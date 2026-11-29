@@ -26,13 +26,13 @@ _LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
 _VOICE_CONTEXT_CHARS = 450   # Super concise context for instant voice synthesis
 
 # Resilient VAD settings:
-# Use LOW start sensitivity, 180ms silence duration, and 200ms prefix padding
-# to prevent false barge-in, eliminate stuttering/breaks, and allow natural pauses in customer speech.
+# Use LOW start/end sensitivity, 550ms silence duration, and 300ms prefix padding
+# to prevent false barge-in, eliminate premature turn cutoffs/breaks, and allow natural pauses in customer speech.
 _OPTIMISED_VAD = types.AutomaticActivityDetection(
     start_of_speech_sensitivity="START_SENSITIVITY_LOW",
     end_of_speech_sensitivity="END_SENSITIVITY_LOW",
-    silence_duration_ms=180,
-    prefix_padding_ms=200,
+    silence_duration_ms=550,
+    prefix_padding_ms=300,
 )
 
 _REALTIME_INPUT_CONFIG = types.RealtimeInputConfig(
@@ -441,7 +441,7 @@ async def _run_live_session(
         "assistant_text": "",
         "is_greeting": True,
     }
-    interrupted_event = asyncio.Event()
+    suppress_stale_audio = False
     turn_generation = 0
 
     def _spawn_tool_task(coro: Any) -> None:
@@ -452,7 +452,6 @@ async def _run_live_session(
     def _invalidate_turn() -> None:
         nonlocal turn_generation
         turn_generation += 1
-        interrupted_event.set()
         for task in list(tool_tasks):
             task.cancel()
 
@@ -532,7 +531,7 @@ async def _run_live_session(
                     assistant.retrieve_context, query_arg, 2
                 )
                 context_text = _trim_voice_context(context_text, limit=_VOICE_CONTEXT_CHARS)
-                if sources:
+                if sources and generation == turn_generation:
                     await _send_json({
                         "type": "sources",
                         "sources": [
@@ -548,8 +547,6 @@ async def _run_live_session(
                 )
 
             if generation != turn_generation or (fc.id and fc.id in cancelled_tool_ids):
-                continue
-            if generation != turn_generation or interrupted_event.is_set():
                 logger.info("Dropping tool response due to barge-in [session=%s]", actual_session_id)
                 return
 
@@ -561,16 +558,14 @@ async def _run_live_session(
                 )
             )
 
-        if (
-            not function_responses
-            or interrupted_event.is_set()
-            or generation != turn_generation
-        ):
+        if not function_responses or generation != turn_generation:
             return
 
-        turn_state["assistant_text"] = ""
-        turn_state["speaker"] = "assistant"
         async with provider_send_lock:
+            if generation != turn_generation:
+                return
+            turn_state["assistant_text"] = ""
+            turn_state["speaker"] = "assistant"
             await session.send_tool_response(function_responses=function_responses)
         await _send_json({
             "type": "status",
@@ -579,6 +574,7 @@ async def _run_live_session(
         })
 
     async def forward_client_to_gemini() -> None:
+        nonlocal suppress_stale_audio
         while True:
             if websocket.client_state == WebSocketState.DISCONNECTED:
                 break
@@ -589,8 +585,6 @@ async def _run_live_session(
 
                 raw_bytes = msg.get("bytes")
                 if raw_bytes:
-                    if turn_state.get("is_greeting") or turn_state["speaker"] == "assistant":
-                        continue
                     async with provider_send_lock:
                         await session.send_realtime_input(
                             audio=types.Blob(
@@ -612,8 +606,6 @@ async def _run_live_session(
                 msg_type = payload.get("type")
 
                 if msg_type == "audio":
-                    if turn_state.get("is_greeting") or turn_state["speaker"] == "assistant":
-                        continue
                     b64_data = payload.get("data", "")
                     if b64_data:
                         pcm_bytes = base64.b64decode(b64_data)
@@ -625,25 +617,30 @@ async def _run_live_session(
                                 )
                             )
 
+                elif msg_type == "audio_stream_end":
+                    async with provider_send_lock:
+                        await session.send_realtime_input(audio_stream_end=True)
+
                 elif msg_type == "interrupt":
                     logger.info("Client requested interrupt [session=%s]", actual_session_id)
                     turn_state["is_greeting"] = False
+                    if turn_state["speaker"] == "assistant":
+                        suppress_stale_audio = True
                     _invalidate_turn()
                     turn_state["speaker"] = "idle"
                     turn_state["user_text"] = ""
                     turn_state["assistant_text"] = ""
-                    interrupted_event.clear()
                     await _send_json({"type": "interrupted"})
                     continue
 
                 elif msg_type == "text":
                     user_text = payload.get("text", "")
                     if user_text:
+                        suppress_stale_audio = False
                         _invalidate_turn()
                         turn_state["user_text"] = user_text
                         turn_state["assistant_text"] = ""
                         turn_state["speaker"] = "user"
-                        interrupted_event.clear()
                         await _send_json({
                             "type": "turn_start",
                             "speaker": "user",
@@ -694,7 +691,10 @@ async def _run_live_session(
                 break
 
     async def forward_gemini_to_client() -> None:
+        nonlocal suppress_stale_audio
         while True:
+            if websocket.client_state == WebSocketState.DISCONNECTED:
+                break
             try:
                 async for response in session.receive():
                     if getattr(response, "go_away", None) is not None:
@@ -711,21 +711,22 @@ async def _run_live_session(
 
                     server_content = response.server_content
                     if server_content is not None:
-                        if server_content.interrupted:
+                        was_interrupted = bool(server_content.interrupted)
+                        if was_interrupted:
                             logger.info("Barge-in detected [session=%s]", actual_session_id)
+                            suppress_stale_audio = False
                             turn_state["is_greeting"] = False
                             _invalidate_turn()
                             turn_state["speaker"] = "user"
                             turn_state["user_text"] = ""
                             turn_state["assistant_text"] = ""
                             await _send_json({"type": "interrupted"})
-                            continue
 
                         interim = getattr(server_content, "interim_input_transcription", None)
                         if interim is not None:
                             t_text = getattr(interim, "text", "") or ""
                             if t_text:
-                                interrupted_event.clear()
+                                suppress_stale_audio = False
                                 await _begin_user_turn()
                                 turn_state["user_text"] = _merge_transcript(
                                     turn_state["user_text"], t_text
@@ -737,17 +738,19 @@ async def _run_live_session(
                         if server_content.input_transcription:
                             t_text = getattr(server_content.input_transcription, "text", "") or ""
                             if t_text:
-                                interrupted_event.clear()
+                                suppress_stale_audio = False
                                 await _begin_user_turn()
                                 turn_state["user_text"] = _merge_transcript(
                                     turn_state["user_text"], t_text
                                 )
                                 await _emit_user_transcript(turn_state["user_text"].strip())
 
-                        if server_content.output_transcription:
+                        if was_interrupted:
+                            continue
+
+                        if server_content.output_transcription and not suppress_stale_audio:
                             t_text = getattr(server_content.output_transcription, "text", "") or ""
                             if t_text:
-                                interrupted_event.clear()
                                 await _begin_assistant_turn()
                                 turn_state["assistant_text"] = _merge_transcript(
                                     turn_state["assistant_text"], t_text
@@ -756,7 +759,7 @@ async def _run_live_session(
                                     turn_state["assistant_text"].strip()
                                 )
 
-                        if server_content.model_turn is not None and not interrupted_event.is_set():
+                        if server_content.model_turn is not None and not suppress_stale_audio:
                             await _begin_assistant_turn()
                             for part in server_content.model_turn.parts or []:
                                 if part.inline_data and part.inline_data.data:
@@ -764,23 +767,27 @@ async def _run_live_session(
 
                         if server_content.turn_complete:
                             turn_state["is_greeting"] = False
-                            if turn_state["user_text"].strip():
-                                await _emit_user_transcript(
-                                    turn_state["user_text"].strip(), interim=False
-                                )
-                            if turn_state["assistant_text"].strip():
-                                await _emit_assistant_transcript(
-                                    turn_state["assistant_text"].strip()
-                                )
-                            turn_state["speaker"] = "idle"
-                            interrupted_event.clear()
-                            await _send_json({
-                                "type": "turn_complete",
-                                "user_transcript": turn_state["user_text"].strip(),
-                                "assistant_transcript": turn_state["assistant_text"].strip(),
-                            })
+                            if suppress_stale_audio:
+                                suppress_stale_audio = False
+                                turn_state["speaker"] = "idle"
+                                turn_state["assistant_text"] = ""
+                            else:
+                                if turn_state["user_text"].strip():
+                                    await _emit_user_transcript(
+                                        turn_state["user_text"].strip(), interim=False
+                                    )
+                                if turn_state["assistant_text"].strip():
+                                    await _emit_assistant_transcript(
+                                        turn_state["assistant_text"].strip()
+                                    )
+                                turn_state["speaker"] = "idle"
+                                await _send_json({
+                                    "type": "turn_complete",
+                                    "user_transcript": turn_state["user_text"].strip(),
+                                    "assistant_transcript": turn_state["assistant_text"].strip(),
+                                })
 
-                    if response.tool_call is not None and not interrupted_event.is_set():
+                    if response.tool_call is not None and not suppress_stale_audio:
                         _spawn_tool_task(_handle_tool_call(response.tool_call, turn_generation))
 
             except WebSocketDisconnect:
