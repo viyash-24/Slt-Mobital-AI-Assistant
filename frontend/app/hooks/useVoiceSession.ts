@@ -15,6 +15,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatSource } from "../types/chat";
 import type { VoiceState } from "../components/AvatarView";
+import { acquireOptimalMicrophoneStream } from "../audio/microphoneConstraints";
+import { buildSpeechCaptureWorkletCode } from "../audio/captureWorklet";
+import {
+  createSpeechEnhancementKernel,
+  SPEECH_ENHANCEMENT_DEFAULTS,
+  type SpeechEnhancementKernel,
+} from "../audio/speechEnhancementKernel";
 
 export type UseVoiceSessionOptions = {
   language: string;
@@ -23,9 +30,6 @@ export type UseVoiceSessionOptions = {
 const OUTPUT_SAMPLE_RATE = 24000;
 const MAX_RECONNECT_ATTEMPTS = 4;
 const RECONNECT_DELAY_MS = 450;
-const BARGE_IN_RMS_THRESHOLD = 0.05;
-const BARGE_IN_HOLD_FRAMES = 5;
-const PRE_ROLL_FRAMES = 12;
 
 const PLAYBACK_PROCESSOR_CODE = `
   const SOURCE_SAMPLE_RATE = 24000;
@@ -232,8 +236,10 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   const micStreamRef = useRef<MediaStream | null>(null);
   const captureContextRef = useRef<AudioContext | null>(null);
   const micWorkletNodeRef = useRef<AudioWorkletNode | null>(null);
-  const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const scriptProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const fallbackKernelRef = useRef<SpeechEnhancementKernel | null>(null);
+  const micEnhancedLevelRef = useRef(0);
+  const hasStreamedSpeechRef = useRef(false);
 
   const playbackContextRef = useRef<AudioContext | null>(null);
   const playbackAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -252,8 +258,6 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   const pcmRemainderRef = useRef<Uint8Array | null>(null);
   const turnCompleteReceivedRef = useRef(true);
   const turnScheduledEndTimeRef = useRef(0);
-  const bargeInFramesRef = useRef(0);
-  const preRollBufferRef = useRef<ArrayBuffer[]>([]);
 
   const animFrameRef = useRef<number | null>(null);
   const isSpeakingRef = useRef(false);
@@ -283,6 +287,20 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     for (const track of micStreamRef.current?.getAudioTracks() ?? []) {
       track.enabled = !isMuted;
     }
+    if (isMuted) {
+      micEnhancedLevelRef.current = 0;
+      hasStreamedSpeechRef.current = false;
+    }
+    if (micWorkletNodeRef.current) {
+      try {
+        micWorkletNodeRef.current.port.postMessage({ type: "set_muted", muted: isMuted });
+      } catch {
+        /* ignore */
+      }
+    }
+    if (fallbackKernelRef.current) {
+      fallbackKernelRef.current.setMuted(isMuted);
+    }
   }, [isMuted]);
 
   useEffect(() => {
@@ -300,20 +318,35 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     }
   }, []);
 
+  const syncAssistantSpeaking = useCallback((speaking: boolean) => {
+    if (micWorkletNodeRef.current) {
+      try {
+        micWorkletNodeRef.current.port.postMessage({
+          type: "set_assistant_speaking",
+          speaking,
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    if (fallbackKernelRef.current) {
+      fallbackKernelRef.current.setAssistantSpeaking(speaking);
+    }
+  }, []);
+
   const finishPlaybackTurn = useCallback(
     (epoch: number) => {
       if (epoch !== playbackEpochRef.current) return;
       clearDrainTimer();
       isGreetingActiveRef.current = false;
       isSpeakingRef.current = false;
-      bargeInFramesRef.current = 0;
-      preRollBufferRef.current = [];
+      syncAssistantSpeaking(false);
       if (stateRef.current === "speaking" || stateRef.current === "thinking") {
         setState("listening");
         setStatusMessage("Listening to you...");
       }
     },
-    [clearDrainTimer]
+    [clearDrainTimer, syncAssistantSpeaking]
   );
 
   const stopAllPlayback = useCallback(() => {
@@ -323,8 +356,6 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     pendingWorkletSamplesRef.current = [];
     turnScheduledEndTimeRef.current = 0;
     turnCompleteReceivedRef.current = true;
-    bargeInFramesRef.current = 0;
-    preRollBufferRef.current = [];
     if (playbackWorkletNodeRef.current) {
       try {
         playbackWorkletNodeRef.current.port.postMessage({ type: "clear" });
@@ -344,12 +375,13 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     activeSourcesSetRef.current.clear();
     isSpeakingRef.current = false;
     isGreetingActiveRef.current = false;
+    syncAssistantSpeaking(false);
     if (playbackContextRef.current) {
       nextPlayTimeRef.current = playbackContextRef.current.currentTime;
     } else {
       nextPlayTimeRef.current = 0;
     }
-  }, [clearDrainTimer]);
+  }, [clearDrainTimer, syncAssistantSpeaking]);
 
   const closeSocket = useCallback(() => {
     if (reconnectTimerRef.current) {
@@ -388,6 +420,9 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       scriptProcessorRef.current.onaudioprocess = null;
       scriptProcessorRef.current = null;
     }
+    fallbackKernelRef.current = null;
+    hasStreamedSpeechRef.current = false;
+    micEnhancedLevelRef.current = 0;
 
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -413,7 +448,6 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       playbackContextRef.current = null;
     }
     playbackAnalyserRef.current = null;
-    micAnalyserRef.current = null;
 
     isClosingRef.current = true;
     closeSocket();
@@ -434,12 +468,8 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
           let sum = 0;
           for (let i = 0; i < data.length; i++) sum += data[i];
           rawLevel = Math.min(1, (sum / data.length / 255) * 1.6);
-        } else if (!isMutedRef.current && micAnalyserRef.current) {
-          const data = new Uint8Array(micAnalyserRef.current.frequencyBinCount);
-          micAnalyserRef.current.getByteFrequencyData(data);
-          let sum = 0;
-          for (let i = 0; i < data.length; i++) sum += data[i];
-          rawLevel = Math.min(1, (sum / data.length / 255) * 2.0);
+        } else if (!isMutedRef.current) {
+          rawLevel = micEnhancedLevelRef.current;
         }
 
         const smoothed = lastLevelRef.current * 0.35 + rawLevel * 0.65;
@@ -607,6 +637,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
         if (!isSpeakingRef.current || stateRef.current !== "speaking") {
           isSpeakingRef.current = true;
+          syncAssistantSpeaking(true);
           setState("speaking");
           setStatusMessage(
             isGreetingActiveRef.current
@@ -664,52 +695,64 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         console.error("Error playing audio chunk:", err);
       }
     },
-    [clearDrainTimer, prewarmPlaybackContext]
+    [clearDrainTimer, prewarmPlaybackContext, syncAssistantSpeaking]
   );
 
-  const sendMicFrame = useCallback(
-    (buffer: ArrayBuffer, rms: number) => {
-      const ws = wsRef.current;
-      if (isMutedRef.current || !ws || ws.readyState !== WebSocket.OPEN) return;
-
-      // Echo-safe full-duplex barge-in:
-      // While the AI voice is actively playing on speakers, buffer the most recent
-      // ~240ms of mic frames and monitor speech energy. Normal human speech triggers
-      // instant local barge-in and flushes the pre-roll so the first syllable is never clipped.
-      if (isSpeakingRef.current) {
-        const preRoll = preRollBufferRef.current;
-        preRoll.push(buffer);
-        if (preRoll.length > PRE_ROLL_FRAMES) {
-          preRoll.shift();
-        }
-
-        if (rms > BARGE_IN_RMS_THRESHOLD) {
-          bargeInFramesRef.current += 1;
-        } else if (rms <= BARGE_IN_RMS_THRESHOLD * 0.6) {
-          bargeInFramesRef.current = Math.max(0, bargeInFramesRef.current - 1);
-        }
-
-        if (bargeInFramesRef.current >= BARGE_IN_HOLD_FRAMES) {
-          bargeInFramesRef.current = 0;
-          const bufferedFrames = preRollBufferRef.current;
-          stopAllPlayback();
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "interrupt" }));
-            for (const frame of bufferedFrames) {
-              ws.send(frame);
-            }
-          }
-          setState("listening");
-          setStatusMessage("Listening to you...");
-        }
+  const handleCaptureEvent = useCallback(
+    (payload: {
+      type: "barge_in" | "vad_frames" | "level";
+      buffers?: ArrayBuffer[];
+      vadTransition?: "none" | "speech_start" | "speech_end";
+      enhRms?: number;
+      isSpeechActive?: boolean;
+    }) => {
+      if (payload.type === "level") {
+        micEnhancedLevelRef.current =
+          payload.isSpeechActive && !isMutedRef.current
+            ? Math.min(1, (payload.enhRms ?? 0) * 5.5)
+            : 0;
         return;
       }
 
-      if (preRollBufferRef.current.length > 0) {
-        preRollBufferRef.current = [];
+      const ws = wsRef.current;
+      const buffers = payload.buffers ?? [];
+
+      if (payload.type === "barge_in") {
+        if (isMutedRef.current || !ws || ws.readyState !== WebSocket.OPEN) return;
+        stopAllPlayback();
+        ws.send(JSON.stringify({ type: "interrupt" }));
+        for (const frame of buffers) {
+          ws.send(frame);
+          hasStreamedSpeechRef.current = true;
+        }
+        micEnhancedLevelRef.current = Math.min(1, (payload.enhRms ?? 0) * 5.5);
+        setState("listening");
+        setStatusMessage("Listening to you...");
+        return;
       }
-      bargeInFramesRef.current = 0;
-      ws.send(buffer);
+
+      // type === "vad_frames"
+      micEnhancedLevelRef.current =
+        payload.isSpeechActive && !isMutedRef.current
+          ? Math.min(1, (payload.enhRms ?? 0) * 5.5)
+          : 0;
+
+      if (isMutedRef.current || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (isSpeakingRef.current) return;
+
+      for (const frame of buffers) {
+        ws.send(frame);
+        hasStreamedSpeechRef.current = true;
+      }
+
+      if (payload.vadTransition === "speech_end" && hasStreamedSpeechRef.current) {
+        hasStreamedSpeechRef.current = false;
+        try {
+          ws.send(JSON.stringify({ type: "audio_stream_end" }));
+        } catch {
+          /* ignore */
+        }
+      }
     },
     [stopAllPlayback]
   );
@@ -721,18 +764,31 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       if (captureContextRef.current.state === "suspended") {
         await captureContextRef.current.resume();
       }
+      if (micWorkletNodeRef.current) {
+        try {
+          micWorkletNodeRef.current.port.postMessage({ type: "reset_vad" });
+          micWorkletNodeRef.current.port.postMessage({
+            type: "set_assistant_speaking",
+            speaking: isSpeakingRef.current,
+          });
+          micWorkletNodeRef.current.port.postMessage({
+            type: "set_muted",
+            muted: isMutedRef.current,
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+      if (fallbackKernelRef.current) {
+        fallbackKernelRef.current.resetVad();
+        fallbackKernelRef.current.setAssistantSpeaking(isSpeakingRef.current);
+        fallbackKernelRef.current.setMuted(isMutedRef.current);
+      }
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      const { stream, diagnostics } = await acquireOptimalMicrophoneStream();
       if (!isCurrent()) {
         stream.getTracks().forEach((track) => track.stop());
         return;
@@ -741,6 +797,14 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         track.enabled = !isMutedRef.current;
       });
       micStreamRef.current = stream;
+
+      const browserAgcActive = diagnostics.autoGainControl === true;
+      console.log(
+        `[Voice] Mic acquired (profile=${diagnostics.constraintProfile}, ` +
+          `AEC=${diagnostics.echoCancellation}, NS=${diagnostics.noiseSuppression}, ` +
+          `AGC=${diagnostics.autoGainControl}, voiceIsolation=${diagnostics.voiceIsolation}, ` +
+          `rate=${diagnostics.sampleRate ?? "auto"})`
+      );
 
       const AudioCtx =
         window.AudioContext ||
@@ -766,80 +830,11 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
       const sourceNode = ctx.createMediaStreamSource(stream);
 
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      micAnalyserRef.current = analyser;
-      sourceNode.connect(analyser);
-
       let workletLoaded = false;
       try {
-        // Inline phase-continuous AudioWorklet processor:
-        // Automatically resamples from any browser sample rate (44.1kHz, 48kHz, etc.)
-        // down to exact 16,000 Hz PCM16 with 320-sample frames (20ms per packet).
-        const processorCode = `
-          const TARGET_SAMPLE_RATE = 16000;
-          const FRAME_SIZE = 320;
-
-          class AudioCaptureProcessor extends AudioWorkletProcessor {
-            constructor() {
-              super();
-              this._buffer = new Float32Array(FRAME_SIZE);
-              this._offset = 0;
-              this._phase = 0.0;
-            }
-
-            process(inputs) {
-              const channel = inputs?.[0]?.[0];
-              if (!channel || channel.length === 0) return true;
-
-              const inRate = sampleRate;
-              if (inRate === TARGET_SAMPLE_RATE) {
-                let srcOffset = 0;
-                while (srcOffset < channel.length) {
-                  const copyLen = Math.min(FRAME_SIZE - this._offset, channel.length - srcOffset);
-                  this._buffer.set(channel.subarray(srcOffset, srcOffset + copyLen), this._offset);
-                  this._offset += copyLen;
-                  srcOffset += copyLen;
-                  if (this._offset >= FRAME_SIZE) {
-                    this._emitFrame();
-                  }
-                }
-              } else {
-                const ratio = inRate / TARGET_SAMPLE_RATE;
-                while (this._phase < channel.length) {
-                  const pFloor = Math.floor(this._phase);
-                  const pCeil = Math.min(pFloor + 1, channel.length - 1);
-                  const frac = this._phase - pFloor;
-                  const sample = channel[pFloor] * (1.0 - frac) + channel[pCeil] * frac;
-
-                  this._buffer[this._offset++] = sample;
-                  if (this._offset >= FRAME_SIZE) {
-                    this._emitFrame();
-                  }
-                  this._phase += ratio;
-                }
-                this._phase -= channel.length;
-              }
-              return true;
-            }
-
-            _emitFrame() {
-              const pcm16 = new Int16Array(FRAME_SIZE);
-              let sumSq = 0;
-              for (let i = 0; i < FRAME_SIZE; i++) {
-                const sample = this._buffer[i];
-                sumSq += sample * sample;
-                const s = Math.max(-1.0, Math.min(1.0, sample));
-                pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-              }
-              const rms = Math.sqrt(sumSq / FRAME_SIZE);
-              this.port.postMessage({ buffer: pcm16.buffer, rms }, [pcm16.buffer]);
-              this._offset = 0;
-            }
-          }
-          registerProcessor("audio-capture-processor", AudioCaptureProcessor);
-        `;
-        // Inline self-contained AudioWorklet data URI — zero HTTP requests, zero static files, zero 404s.
+        // Self-contained AudioWorklet data URI running STFT spectral noise suppression,
+        // primary-speaker isolation, and two-stage hysteresis VAD off the main thread.
+        const processorCode = buildSpeechCaptureWorkletCode();
         const workletUri = "data:text/javascript;charset=utf-8," + encodeURIComponent(processorCode);
         await ctx.audioWorklet.addModule(workletUri);
 
@@ -849,12 +844,32 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
           if (captureContextRef.current === ctx) captureContextRef.current = null;
           return;
         }
-        const workletNode = new AudioWorkletNode(ctx, "audio-capture-processor");
+        const workletNode = new AudioWorkletNode(ctx, "speech-enhanced-capture-processor", {
+          processorOptions: { browserAgcActive },
+        });
         micWorkletNodeRef.current = workletNode;
 
-        workletNode.port.onmessage = (event: MessageEvent<{ buffer: ArrayBuffer; rms: number }>) => {
-          const { buffer, rms } = event.data;
-          sendMicFrame(buffer, rms);
+        workletNode.port.postMessage({
+          type: "set_assistant_speaking",
+          speaking: isSpeakingRef.current,
+        });
+        workletNode.port.postMessage({
+          type: "set_muted",
+          muted: isMutedRef.current,
+        });
+
+        workletNode.port.onmessage = (
+          event: MessageEvent<{
+            type: "barge_in" | "vad_frames" | "level";
+            buffers?: ArrayBuffer[];
+            vadTransition?: "none" | "speech_start" | "speech_end";
+            enhRms?: number;
+            isSpeechActive?: boolean;
+          }>
+        ) => {
+          if (event.data) {
+            handleCaptureEvent(event.data);
+          }
         };
 
         sourceNode.connect(workletNode);
@@ -864,54 +879,59 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         silentGain.connect(ctx.destination);
 
         workletLoaded = true;
-        console.log(`[Voice] AudioWorklet active @ ${ctx.sampleRate}Hz -> 16000Hz (20ms frames)`);
+        console.log(
+          `[Voice] Speech-Enhanced AudioWorklet active @ ${ctx.sampleRate}Hz -> 16000Hz (20ms frames, Hybrid VAD)`
+        );
       } catch {
         // Fallback to ScriptProcessorNode cleanly without noisy console warnings
       }
 
       if (!workletLoaded) {
-        let phase = 0.0;
-        const ratio = ctx.sampleRate / 16000.0;
-        const processor = ctx.createScriptProcessor(256, 1, 1);
+        const kernel = createSpeechEnhancementKernel({
+          inputSampleRate: ctx.sampleRate,
+          targetSampleRate: SPEECH_ENHANCEMENT_DEFAULTS.TARGET_SAMPLE_RATE,
+          frameSize: SPEECH_ENHANCEMENT_DEFAULTS.FRAME_SIZE,
+          browserAgcActive,
+          preRollFrames: SPEECH_ENHANCEMENT_DEFAULTS.PRE_ROLL_FRAMES,
+          hangoverFrames: SPEECH_ENHANCEMENT_DEFAULTS.HANGOVER_FRAMES,
+          bargeInHoldFrames: SPEECH_ENHANCEMENT_DEFAULTS.BARGE_IN_HOLD_FRAMES,
+        });
+        kernel.setAssistantSpeaking(isSpeakingRef.current);
+        kernel.setMuted(isMutedRef.current);
+        fallbackKernelRef.current = kernel;
+
+        const processor = ctx.createScriptProcessor(512, 1, 1);
         scriptProcessorRef.current = processor;
 
         processor.onaudioprocess = (e) => {
-          const ws = wsRef.current;
-          if (isMutedRef.current || !ws || ws.readyState !== WebSocket.OPEN) return;
           const channel = e.inputBuffer.getChannelData(0);
+          const res = kernel.processSamples(channel);
 
-          let sumSq = 0;
-          for (let i = 0; i < channel.length; i++) {
-            sumSq += channel[i] * channel[i];
-          }
-          const rms = Math.sqrt(sumSq / channel.length);
-
-          if (ctx.sampleRate === 16000) {
-            const pcm16 = new Int16Array(channel.length);
-            for (let i = 0; i < channel.length; i++) {
-              const s = Math.max(-1, Math.min(1, channel[i]));
-              pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-            }
-            if (pcm16.length > 0) sendMicFrame(pcm16.buffer, rms);
+          if (res.bargeInTriggered) {
+            handleCaptureEvent({
+              type: "barge_in",
+              buffers: res.bargeInFrames.map((f) => f.pcm16.buffer as ArrayBuffer),
+              enhRms: res.metrics.enhRms,
+            });
             return;
           }
 
-          const outSamples: number[] = [];
-          while (phase < channel.length) {
-            const posFloor = Math.floor(phase);
-            const posCeil = Math.min(posFloor + 1, channel.length - 1);
-            const frac = phase - posFloor;
-            const sample = channel[posFloor] * (1.0 - frac) + channel[posCeil] * frac;
-            const s = Math.max(-1, Math.min(1, sample));
-            outSamples.push(s < 0 ? s * 0x8000 : s * 0x7fff);
-            phase += ratio;
+          if (res.emittedFrames.length > 0 || res.vadTransition !== "none") {
+            handleCaptureEvent({
+              type: "vad_frames",
+              buffers: res.emittedFrames.map((f) => f.pcm16.buffer as ArrayBuffer),
+              vadTransition: res.vadTransition,
+              enhRms: res.metrics.enhRms,
+              isSpeechActive: res.metrics.isSpeechActive,
+            });
+            return;
           }
-          phase -= channel.length;
 
-          if (outSamples.length > 0) {
-            const pcm16 = new Int16Array(outSamples);
-            sendMicFrame(pcm16.buffer, rms);
-          }
+          handleCaptureEvent({
+            type: "level",
+            enhRms: res.metrics.isSpeechActive ? res.metrics.enhRms : 0,
+            isSpeechActive: res.metrics.isSpeechActive,
+          });
         };
 
         sourceNode.connect(processor);
@@ -919,7 +939,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         silentGain.gain.value = 0;
         processor.connect(silentGain);
         silentGain.connect(ctx.destination);
-        console.log(`[Voice] ScriptProcessor active @ ${ctx.sampleRate}Hz`);
+        console.log(`[Voice] Speech-Enhanced ScriptProcessor active @ ${ctx.sampleRate}Hz`);
       }
     } catch (err) {
       console.warn("Microphone access error:", err);
@@ -929,7 +949,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       setErrorMessage("Please grant microphone access to talk with the AI Assistant.");
       setStatusMessage("Microphone Required");
     }
-  }, [sendMicFrame]);
+  }, [handleCaptureEvent]);
 
   const startSession = useCallback(async () => {
     if (startLockRef.current) return;
@@ -1004,6 +1024,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
               reconnectAttemptsRef.current = 0;
               isGreetingActiveRef.current = true;
               isSpeakingRef.current = false;
+              syncAssistantSpeaking(false);
               setState("speaking");
               setStatusMessage("AI Assistant is greeting you...");
               break;
@@ -1164,7 +1185,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     } finally {
       startLockRef.current = false;
     }
-  }, [clearDrainTimer, closeSocket, finishPlaybackTurn, initMicrophone, playPcmBuffer, prewarmPlaybackContext, startVisualizerLoop, stopAllPlayback]);
+  }, [clearDrainTimer, closeSocket, finishPlaybackTurn, initMicrophone, playPcmBuffer, prewarmPlaybackContext, startVisualizerLoop, stopAllPlayback, syncAssistantSpeaking]);
 
   const scheduleReconnect = useCallback((generation: number) => {
     if (userEndedRef.current || terminalErrorRef.current || generation !== connGenRef.current) return;
