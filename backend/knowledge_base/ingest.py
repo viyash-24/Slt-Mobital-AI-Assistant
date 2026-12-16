@@ -543,8 +543,8 @@ def ingest_knowledge_base(
     Returns a dict mapping source filename → number of vectors written.
     """
     settings = settings or get_settings()
-    if not settings.google_api_key:
-        raise RuntimeError("GOOGLE_API_KEY is not configured.")
+    if not settings.ai_configured:
+        raise RuntimeError("AI credentials (GOOGLE_API_KEY or Vertex AI) are not configured.")
     if not dry_run and not settings.database_configured:
         raise RuntimeError("DATABASE_URL is not configured.")
 
