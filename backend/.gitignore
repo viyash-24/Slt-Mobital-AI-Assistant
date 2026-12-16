@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+credentials/
+*service-account*.json
+*credentials*.json
 
 # Virtual environments
 .venv/
