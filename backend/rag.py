@@ -33,8 +33,8 @@ class RagService:
         self._cached_vector_store: PGVector | None = None
 
     def _require_configuration(self) -> None:
-        if not self.settings.google_api_key:
-            raise RuntimeError("GOOGLE_API_KEY is not configured")
+        if not self.settings.ai_configured:
+            raise RuntimeError("AI credentials (GOOGLE_API_KEY or Vertex AI) are not configured")
         if not self.settings.database_configured:
             raise RuntimeError("DATABASE_URL is not configured")
 
