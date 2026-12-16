@@ -17,6 +17,7 @@ from google.genai import types
 from app.application.services.assistant_service import AssistantService
 from config import Settings
 from prompt import get_live_voice_system_prompt
+from vertex_client import build_genai_client, normalize_model_name
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +26,14 @@ router = APIRouter()
 _LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
 _VOICE_CONTEXT_CHARS = 450   # Super concise context for instant voice synthesis
 
-# Resilient VAD settings:
-# Use LOW start/end sensitivity, 550ms silence duration, and 300ms prefix padding
-# to prevent false barge-in, eliminate premature turn cutoffs/breaks, and allow natural pauses in customer speech.
+# Resilient VAD settings (Hybrid VAD with client-side speech enhancement & hangover):
+# Use LOW start/end sensitivity, 650ms silence duration, and 300ms prefix padding
+# so natural mid-sentence pauses (<= 600ms) are never split, while client-side
+# `audio_stream_end` finalizes turns promptly upon end-of-speech.
 _OPTIMISED_VAD = types.AutomaticActivityDetection(
     start_of_speech_sensitivity="START_SENSITIVITY_LOW",
     end_of_speech_sensitivity="END_SENSITIVITY_LOW",
-    silence_duration_ms=550,
+    silence_duration_ms=650,
     prefix_padding_ms=300,
 )
 
@@ -48,23 +50,33 @@ _CONTEXT_COMPRESSION = types.ContextWindowCompressionConfig(
 _LIVE_CONNECT_TIMEOUT = 30.0
 
 _cached_client: genai.Client | None = None
-_cached_api_key: str | None = None
+_cached_client_key: tuple[Any, ...] | None = None
 
 
-def _get_genai_client(api_key: str) -> genai.Client:
-    global _cached_client, _cached_api_key
-    if _cached_client is None or _cached_api_key != api_key:
-        _cached_client = genai.Client(
-            api_key=api_key,
+def _get_genai_client(settings: Settings) -> genai.Client:
+    global _cached_client, _cached_client_key
+    live_location = (settings.google_cloud_live_location or "us-central1").strip()
+    client_key = (
+        settings.use_vertex_ai,
+        settings.resolved_gcp_project if settings.use_vertex_ai else "",
+        live_location if settings.use_vertex_ai else "",
+        str(settings.vertex_credentials_path or "") if settings.use_vertex_ai else "",
+        "" if settings.use_vertex_ai else settings.google_api_key.strip(),
+    )
+    if _cached_client is None or _cached_client_key != client_key:
+        _cached_client = build_genai_client(
+            settings,
             http_options=types.HttpOptions(
                 async_client_args={"ping_interval": None, "ping_timeout": None}
             ),
+            use_cache=False,
+            location_override=live_location if settings.use_vertex_ai else None,
         )
         if hasattr(_cached_client, "_api_client") and hasattr(
             _cached_client._api_client, "_websocket_ssl_ctx"
         ):
             _cached_client._api_client._websocket_ssl_ctx["open_timeout"] = 30
-        _cached_api_key = api_key
+        _cached_client_key = client_key
     return _cached_client
 
 
@@ -245,7 +257,7 @@ def _is_live_config_compatibility_error(exc: Exception) -> bool:
     code = getattr(exc, "code", None)
     message = str(exc).lower()
     return (
-        code in (400, "400", "INVALID_ARGUMENT")
+        code in (400, "400", 1007, 1008, "INVALID_ARGUMENT")
         and any(term in message for term in ("language", "transcription", "thinking"))
     )
 
@@ -279,27 +291,42 @@ def voice_live_router(assistant: AssistantService, settings: Settings) -> APIRou
     ) -> None:
         await websocket.accept()
         actual_session_id = session_id or str(uuid4())
-        live_model = settings.gemini_live_model or _LIVE_MODEL
+        live_model = normalize_model_name(
+            settings.gemini_live_model or _LIVE_MODEL,
+            use_vertex_ai=settings.use_vertex_ai,
+        )
         logger.info(
-            "Voice WS connected [session=%s lang=%s model=%s]",
+            "Voice WS connected [session=%s lang=%s model=%s vertexai=%s]",
             actual_session_id,
             language,
             live_model,
+            settings.use_vertex_ai,
         )
 
-        if not settings.google_api_key:
-            logger.error("GOOGLE_API_KEY is not configured for Live API.")
+        if not settings.ai_configured:
+            logger.error("Gemini/Vertex AI credentials are not configured for Live API.")
             await _safe_send_json(websocket, {
                 "type": "error",
-                "message": "Google API key is not configured on the backend.",
+                "message": "AI credentials are not configured on the backend.",
             })
             await _safe_close(websocket, code=1008)
             return
 
-        client = _get_genai_client(settings.google_api_key)
+        try:
+            client = _get_genai_client(settings)
+        except Exception as cred_exc:
+            logger.error("Failed to initialize AI client for Live API: %s", cred_exc)
+            await _safe_send_json(websocket, {
+                "type": "error",
+                "message": "AI credentials configuration error on the backend.",
+            })
+            await _safe_close(websocket, code=1008)
+            return
+
         configs = [
             _build_live_config(language, live_model=live_model, with_language_hint=True, with_zero_thinking=True),
             _build_live_config(language, live_model=live_model, with_language_hint=False, with_zero_thinking=True),
+            _build_live_config(language, live_model=live_model, with_language_hint=False, with_zero_thinking=False),
         ]
 
         session_cm = None
