@@ -14,9 +14,10 @@ def health_router(settings, rag_service, knowledge_base_count: int) -> APIRouter
     @router.get("/api/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         database_is_ready = rag_service.database_ready()
+        ai_ready = settings.ai_configured
         return HealthResponse(
-            status="ok" if database_is_ready and settings.google_api_key else "degraded",
-            gemini_configured=bool(settings.google_api_key),
+            status="ok" if database_is_ready and ai_ready else "degraded",
+            gemini_configured=ai_ready,
             database_configured=settings.database_configured,
             database_ready=database_is_ready,
             knowledge_base_documents=knowledge_base_count,
