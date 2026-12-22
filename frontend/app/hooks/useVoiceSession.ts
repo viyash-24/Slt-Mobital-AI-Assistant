@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatSource } from "../types/chat";
 import type { VoiceState } from "../components/AvatarView";
+import { getVoiceWebSocketBaseUrl } from "../services/apiConfig";
 import { acquireOptimalMicrophoneStream } from "../audio/microphoneConstraints";
 import { buildSpeechCaptureWorkletCode } from "../audio/captureWorklet";
 import {
@@ -180,18 +181,7 @@ function getVoiceWebSocketUrl(
   sessionId: string,
   language: string
 ): string {
-  const envApi = process.env.NEXT_PUBLIC_API_URL;
-
-  if (!envApi) {
-    throw new Error(
-      "NEXT_PUBLIC_API_URL is not configured"
-    );
-  }
-
-  const wsBase = envApi
-    .replace(/^http/i, "ws")
-    .replace(/\/+$/, "");
-
+  const wsBase = getVoiceWebSocketBaseUrl();
   const url = new URL(`${wsBase}/api/voice/live`);
 
   url.searchParams.set("session_id", sessionId);
@@ -319,6 +309,9 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   }, []);
 
   const syncAssistantSpeaking = useCallback((speaking: boolean) => {
+    if (speaking) {
+      hasStreamedSpeechRef.current = false;
+    }
     if (micWorkletNodeRef.current) {
       try {
         micWorkletNodeRef.current.port.postMessage({
@@ -425,11 +418,15 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     micEnhancedLevelRef.current = 0;
 
     if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
       micStreamRef.current = null;
     }
 
     if (captureContextRef.current) {
+      captureContextRef.current.onstatechange = null;
       captureContextRef.current.close().catch(() => {});
       captureContextRef.current = null;
     }
@@ -650,6 +647,9 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         const now = activeContext.currentTime;
         if (nextPlayTimeRef.current < now) {
           nextPlayTimeRef.current = now + 0.12;
+        } else if (nextPlayTimeRef.current > now + 6.0) {
+          // Prevent drifted clock from holding the turn_complete watchdog open too long
+          nextPlayTimeRef.current = now + 1.5;
         }
 
         // 3. Route through AudioWorklet ring-buffer player for click-free, gapless playback
@@ -760,7 +760,14 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   const initMicrophone = useCallback(async (generation: number) => {
     const isCurrent = () => generation === connGenRef.current && !userEndedRef.current;
     microphoneErrorRef.current = false;
-    if (micStreamRef.current && captureContextRef.current) {
+    const hasLiveTrack = Boolean(
+      micStreamRef.current?.getAudioTracks().some((track) => track.readyState === "live")
+    );
+    const hasOpenCaptureCtx = Boolean(
+      captureContextRef.current && captureContextRef.current.state !== "closed"
+    );
+
+    if (hasLiveTrack && hasOpenCaptureCtx && captureContextRef.current) {
       if (captureContextRef.current.state === "suspended") {
         await captureContextRef.current.resume();
       }
@@ -785,6 +792,27 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         fallbackKernelRef.current.setMuted(isMutedRef.current);
       }
       return;
+    }
+
+    // Clean up stale/ended microphone tracks or closed capture AudioContext before re-acquiring
+    if (micWorkletNodeRef.current) {
+      micWorkletNodeRef.current.port.onmessage = null;
+      micWorkletNodeRef.current.disconnect();
+      micWorkletNodeRef.current = null;
+    }
+    if (scriptProcessorRef.current) {
+      scriptProcessorRef.current.disconnect();
+      scriptProcessorRef.current.onaudioprocess = null;
+      scriptProcessorRef.current = null;
+    }
+    fallbackKernelRef.current = null;
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((track) => track.stop());
+      micStreamRef.current = null;
+    }
+    if (captureContextRef.current) {
+      captureContextRef.current.close().catch(() => {});
+      captureContextRef.current = null;
     }
 
     try {
@@ -818,11 +846,38 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       }
       captureContextRef.current = ctx;
 
+      const audioCtxStateGuard = () => {
+        if (captureContextRef.current === ctx && ctx.state === "suspended" && !userEndedRef.current) {
+          ctx.resume().catch(() => {});
+        }
+      };
+      ctx.onstatechange = audioCtxStateGuard;
+
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          if (!isCurrent() || userEndedRef.current || micStreamRef.current !== stream) return;
+          console.warn("[Voice] Microphone track ended unexpectedly");
+          micEnhancedLevelRef.current = 0;
+          if (hasStreamedSpeechRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
+            hasStreamedSpeechRef.current = false;
+            try {
+              wsRef.current.send(JSON.stringify({ type: "audio_stream_end" }));
+            } catch {
+              /* ignore */
+            }
+          }
+        };
+      });
+
       if (ctx.state === "suspended") {
         await ctx.resume();
       }
       if (!isCurrent()) {
-        stream.getTracks().forEach((track) => track.stop());
+        ctx.onstatechange = null;
+        stream.getTracks().forEach((track) => {
+          track.onended = null;
+          track.stop();
+        });
         await ctx.close().catch(() => {});
         if (captureContextRef.current === ctx) captureContextRef.current = null;
         return;
@@ -832,15 +887,32 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
       let workletLoaded = false;
       try {
-        // Self-contained AudioWorklet data URI running STFT spectral noise suppression,
+        // Self-contained AudioWorklet module running STFT spectral noise suppression,
         // primary-speaker isolation, and two-stage hysteresis VAD off the main thread.
         const processorCode = buildSpeechCaptureWorkletCode();
-        const workletUri = "data:text/javascript;charset=utf-8," + encodeURIComponent(processorCode);
-        await ctx.audioWorklet.addModule(workletUri);
+        if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function" && typeof Blob !== "undefined") {
+          const blob = new Blob([processorCode], { type: "application/javascript" });
+          const blobUrl = URL.createObjectURL(blob);
+          try {
+            await ctx.audioWorklet.addModule(blobUrl);
+          } catch {
+            const workletUri = "data:text/javascript;charset=utf-8," + encodeURIComponent(processorCode);
+            await ctx.audioWorklet.addModule(workletUri);
+          } finally {
+            URL.revokeObjectURL(blobUrl);
+          }
+        } else {
+          const workletUri = "data:text/javascript;charset=utf-8," + encodeURIComponent(processorCode);
+          await ctx.audioWorklet.addModule(workletUri);
+        }
 
         if (!isCurrent()) {
+          ctx.onstatechange = null;
           await ctx.close().catch(() => {});
-          stream.getTracks().forEach((track) => track.stop());
+          stream.getTracks().forEach((track) => {
+            track.onended = null;
+            track.stop();
+          });
           if (captureContextRef.current === ctx) captureContextRef.current = null;
           return;
         }
@@ -882,8 +954,8 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         console.log(
           `[Voice] Speech-Enhanced AudioWorklet active @ ${ctx.sampleRate}Hz -> 16000Hz (20ms frames, Hybrid VAD)`
         );
-      } catch {
-        // Fallback to ScriptProcessorNode cleanly without noisy console warnings
+      } catch (workletErr) {
+        console.warn("[Voice] AudioWorklet unavailable, falling back to ScriptProcessor:", workletErr);
       }
 
       if (!workletLoaded) {
@@ -956,6 +1028,9 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     startLockRef.current = true;
     userEndedRef.current = false;
     terminalErrorRef.current = false;
+    if (stateRef.current === "idle" || stateRef.current === "error") {
+      reconnectAttemptsRef.current = 0;
+    }
 
     const generation = ++connGenRef.current;
     isClosingRef.current = true;
@@ -1057,18 +1132,22 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
               if (msg.data) playPcmBuffer(decodeBase64Pcm(msg.data));
               break;
 
-            case "interrupted":
+            case "interrupted": {
+              const wasSpeaking = isSpeakingRef.current;
               stopAllPlayback();
               isGreetingActiveRef.current = false;
               isSpeakingRef.current = false;
               turnCompleteRef.current = true;
               turnCompleteReceivedRef.current = true;
-              setUserTranscript("");
+              if (wasSpeaking) {
+                setUserTranscript("");
+              }
               setAssistantTranscript("");
               setSources([]);
               setState("listening");
               setStatusMessage("Listening to you...");
               break;
+            }
 
             case "turn_complete": {
               turnCompleteRef.current = true;
@@ -1080,7 +1159,10 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
               const audioTime = currentCtx ? currentCtx.currentTime : 0;
               const scheduledEnd = turnScheduledEndTimeRef.current;
               const currentEpoch = playbackEpochRef.current;
-              const remainingMs = Math.max(80, (scheduledEnd - audioTime) * 1000 + 80);
+              const remainingMs = Math.min(
+                4500,
+                Math.max(80, (scheduledEnd - audioTime) * 1000 + 80)
+              );
 
               if (playbackWorkletReadyRef.current && playbackWorkletNodeRef.current) {
                 try {
@@ -1160,10 +1242,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
       ws.onerror = () => {
         if (!isCurrent() || isClosingRef.current) return;
-        console.error("[Voice] WebSocket error");
-        setState("error");
-        setErrorMessage("Unable to connect to the voice assistant. Ensure backend is running.");
-        setStatusMessage("Connection Failed");
+        console.warn("[Voice] WebSocket error (awaiting close/reconnect)");
       };
 
       ws.onclose = (event) => {
@@ -1192,12 +1271,14 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     if (reconnectTimerRef.current) return;
     if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
       setState("error");
-      setErrorMessage("Voice connection dropped. Please retry.");
+      setErrorMessage("Unable to connect to the voice assistant. Ensure backend is running.");
       setStatusMessage("Connection Lost");
       return;
     }
     reconnectAttemptsRef.current += 1;
     const delayMs = RECONNECT_DELAY_MS * reconnectAttemptsRef.current;
+    setState("connecting");
+    setErrorMessage(null);
     setStatusMessage("Connection lost. Reconnecting...");
     reconnectTimerRef.current = setTimeout(() => {
       reconnectTimerRef.current = null;
