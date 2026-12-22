@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -24,16 +25,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
-_VOICE_CONTEXT_CHARS = 450   # Super concise context for instant voice synthesis
+_VOICE_CONTEXT_CHARS = 2400  # Keep full package/FAQ details while bounding Live context tokens
 
 # Resilient VAD settings (Hybrid VAD with client-side speech enhancement & hangover):
-# Use LOW start/end sensitivity, 650ms silence duration, and 300ms prefix padding
-# so natural mid-sentence pauses (<= 600ms) are never split, while client-side
+# Use LOW start/end sensitivity, 800ms silence duration, and 300ms prefix padding
+# so natural mid-sentence pauses (<= 760ms) are never split, while client-side
 # `audio_stream_end` finalizes turns promptly upon end-of-speech.
 _OPTIMISED_VAD = types.AutomaticActivityDetection(
     start_of_speech_sensitivity="START_SENSITIVITY_LOW",
     end_of_speech_sensitivity="END_SENSITIVITY_LOW",
-    silence_duration_ms=650,
+    silence_duration_ms=800,
     prefix_padding_ms=300,
 )
 
@@ -142,8 +143,9 @@ def _build_rag_tool() -> types.Tool:
             types.FunctionDeclaration(
                 name="query_slt_knowledge",
                 description=(
-                    "Retrieve official SLT-MOBITEL verified knowledge on broadband packages, "
-                    "fiber connection charges, data limits, router configurations, and customer support."
+                    "Retrieve official SLT-MOBITEL verified knowledge on Fibre/FTTH, 4G LTE, ADSL, "
+                    "PEO TV, mobile plans, roaming, new connection charges, rentals, data limits, "
+                    "billing/payments, router troubleshooting, and customer support."
                 ),
                 parameters=types.Schema(
                     type="OBJECT",
@@ -469,7 +471,18 @@ async def _run_live_session(
         "is_greeting": True,
     }
     suppress_stale_audio = False
+    suppress_stale_until = 0.0
     turn_generation = 0
+    turn_done_emitted = False
+    pending_tool_calls = 0
+    awaiting_post_tool_turn = False
+    post_tool_output_seen = False
+
+    def _is_suppressing_stale() -> bool:
+        nonlocal suppress_stale_audio
+        if suppress_stale_audio and time.monotonic() >= suppress_stale_until:
+            suppress_stale_audio = False
+        return suppress_stale_audio
 
     def _spawn_tool_task(coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -477,8 +490,10 @@ async def _run_live_session(
         task.add_done_callback(tool_tasks.discard)
 
     def _invalidate_turn() -> None:
-        nonlocal turn_generation
+        nonlocal turn_generation, awaiting_post_tool_turn, post_tool_output_seen
         turn_generation += 1
+        awaiting_post_tool_turn = False
+        post_tool_output_seen = False
         for task in list(tool_tasks):
             task.cancel()
 
@@ -534,74 +549,79 @@ async def _run_live_session(
             })
 
     async def _handle_tool_call(tool_call: Any, generation: int) -> None:
-        function_responses: list[types.FunctionResponse] = []
-        for fc in tool_call.function_calls or []:
-            if generation != turn_generation or (fc.id and fc.id in cancelled_tool_ids):
-                continue
-            if fc.name != "query_slt_knowledge":
-                continue
+        nonlocal pending_tool_calls
+        pending_tool_calls += 1
+        try:
+            function_responses: list[types.FunctionResponse] = []
+            for fc in tool_call.function_calls or []:
+                if generation != turn_generation or (fc.id and fc.id in cancelled_tool_ids):
+                    continue
+                if fc.name != "query_slt_knowledge":
+                    continue
 
-            query_arg = (fc.args or {}).get("query", "")
-            logger.info(
-                "RAG tool call: query_slt_knowledge('%s') [session=%s]",
-                query_arg,
-                actual_session_id,
-            )
+                query_arg = (fc.args or {}).get("query", "")
+                logger.info(
+                    "RAG tool call: query_slt_knowledge('%s') [session=%s]",
+                    query_arg,
+                    actual_session_id,
+                )
+                await _send_json({
+                    "type": "status",
+                    "state": "thinking",
+                    "detail": f"Searching knowledge: {query_arg}",
+                })
+
+                try:
+                    context_text, sources = await asyncio.to_thread(
+                        assistant.retrieve_context, query_arg, 4
+                    )
+                    context_text = _trim_voice_context(context_text, limit=_VOICE_CONTEXT_CHARS)
+                    if sources and generation == turn_generation:
+                        await _send_json({
+                            "type": "sources",
+                            "sources": [
+                                {"title": s.title, "category": s.category}
+                                for s in sources
+                            ],
+                        })
+                except Exception as exc:
+                    logger.warning("RAG retrieval error: %s", exc)
+                    context_text = (
+                        "Information could not be retrieved at this moment. "
+                        "Advise the customer to contact SLT customer care on 1212."
+                    )
+
+                if generation != turn_generation or (fc.id and fc.id in cancelled_tool_ids):
+                    logger.info("Dropping tool response due to barge-in [session=%s]", actual_session_id)
+                    return
+
+                function_responses.append(
+                    types.FunctionResponse(
+                        name=fc.name,
+                        id=fc.id,
+                        response={"result": context_text},
+                    )
+                )
+
+            if not function_responses or generation != turn_generation:
+                return
+
+            async with provider_send_lock:
+                if generation != turn_generation:
+                    return
+                turn_state["assistant_text"] = ""
+                turn_state["speaker"] = "assistant"
+                await session.send_tool_response(function_responses=function_responses)
             await _send_json({
                 "type": "status",
                 "state": "thinking",
-                "detail": f"Searching knowledge: {query_arg}",
+                "detail": "Formatting response...",
             })
-
-            try:
-                context_text, sources = await asyncio.to_thread(
-                    assistant.retrieve_context, query_arg, 2
-                )
-                context_text = _trim_voice_context(context_text, limit=_VOICE_CONTEXT_CHARS)
-                if sources and generation == turn_generation:
-                    await _send_json({
-                        "type": "sources",
-                        "sources": [
-                            {"title": s.title, "category": s.category}
-                            for s in sources
-                        ],
-                    })
-            except Exception as exc:
-                logger.warning("RAG retrieval error: %s", exc)
-                context_text = (
-                    "Information could not be retrieved at this moment. "
-                    "Advise the customer to contact SLT customer care on 1212."
-                )
-
-            if generation != turn_generation or (fc.id and fc.id in cancelled_tool_ids):
-                logger.info("Dropping tool response due to barge-in [session=%s]", actual_session_id)
-                return
-
-            function_responses.append(
-                types.FunctionResponse(
-                    name=fc.name,
-                    id=fc.id,
-                    response={"result": context_text},
-                )
-            )
-
-        if not function_responses or generation != turn_generation:
-            return
-
-        async with provider_send_lock:
-            if generation != turn_generation:
-                return
-            turn_state["assistant_text"] = ""
-            turn_state["speaker"] = "assistant"
-            await session.send_tool_response(function_responses=function_responses)
-        await _send_json({
-            "type": "status",
-            "state": "thinking",
-            "detail": "Formatting response...",
-        })
+        finally:
+            pending_tool_calls = max(0, pending_tool_calls - 1)
 
     async def forward_client_to_gemini() -> None:
-        nonlocal suppress_stale_audio
+        nonlocal suppress_stale_audio, suppress_stale_until, turn_done_emitted
         while True:
             if websocket.client_state == WebSocketState.DISCONNECTED:
                 break
@@ -653,7 +673,9 @@ async def _run_live_session(
                     turn_state["is_greeting"] = False
                     if turn_state["speaker"] == "assistant":
                         suppress_stale_audio = True
+                        suppress_stale_until = time.monotonic() + 0.85
                     _invalidate_turn()
+                    turn_done_emitted = False
                     turn_state["speaker"] = "idle"
                     turn_state["user_text"] = ""
                     turn_state["assistant_text"] = ""
@@ -718,7 +740,8 @@ async def _run_live_session(
                 break
 
     async def forward_gemini_to_client() -> None:
-        nonlocal suppress_stale_audio
+        nonlocal suppress_stale_audio, suppress_stale_until, turn_done_emitted
+        nonlocal awaiting_post_tool_turn, post_tool_output_seen
         while True:
             if websocket.client_state == WebSocketState.DISCONNECTED:
                 break
@@ -735,6 +758,8 @@ async def _run_live_session(
                     cancellation = getattr(response, "tool_call_cancellation", None)
                     if cancellation is not None and cancellation.ids:
                         cancelled_tool_ids.update(cancellation.ids)
+                        if turn_state["speaker"] == "assistant" and not turn_state["assistant_text"]:
+                            turn_state["speaker"] = "idle"
 
                     server_content = response.server_content
                     if server_content is not None:
@@ -742,6 +767,8 @@ async def _run_live_session(
                         if was_interrupted:
                             logger.info("Barge-in detected [session=%s]", actual_session_id)
                             suppress_stale_audio = False
+                            suppress_stale_until = 0.0
+                            turn_done_emitted = False
                             turn_state["is_greeting"] = False
                             _invalidate_turn()
                             turn_state["speaker"] = "user"
@@ -754,6 +781,8 @@ async def _run_live_session(
                             t_text = getattr(interim, "text", "") or ""
                             if t_text:
                                 suppress_stale_audio = False
+                                suppress_stale_until = 0.0
+                                turn_done_emitted = False
                                 await _begin_user_turn()
                                 turn_state["user_text"] = _merge_transcript(
                                     turn_state["user_text"], t_text
@@ -766,6 +795,8 @@ async def _run_live_session(
                             t_text = getattr(server_content.input_transcription, "text", "") or ""
                             if t_text:
                                 suppress_stale_audio = False
+                                suppress_stale_until = 0.0
+                                turn_done_emitted = False
                                 await _begin_user_turn()
                                 turn_state["user_text"] = _merge_transcript(
                                     turn_state["user_text"], t_text
@@ -775,9 +806,15 @@ async def _run_live_session(
                         if was_interrupted:
                             continue
 
-                        if server_content.output_transcription and not suppress_stale_audio:
+                        suppressing = _is_suppressing_stale()
+
+                        if server_content.output_transcription and not suppressing:
                             t_text = getattr(server_content.output_transcription, "text", "") or ""
                             if t_text:
+                                turn_done_emitted = False
+                                if awaiting_post_tool_turn:
+                                    awaiting_post_tool_turn = False
+                                    post_tool_output_seen = True
                                 await _begin_assistant_turn()
                                 turn_state["assistant_text"] = _merge_transcript(
                                     turn_state["assistant_text"], t_text
@@ -786,19 +823,43 @@ async def _run_live_session(
                                     turn_state["assistant_text"].strip()
                                 )
 
-                        if server_content.model_turn is not None and not suppress_stale_audio:
-                            await _begin_assistant_turn()
-                            for part in server_content.model_turn.parts or []:
-                                if part.inline_data and part.inline_data.data:
-                                    await _send_bytes(part.inline_data.data)
+                        if server_content.model_turn is not None and not suppressing:
+                            has_audio_parts = any(
+                                bool(part.inline_data and part.inline_data.data)
+                                for part in (server_content.model_turn.parts or [])
+                            )
+                            if has_audio_parts:
+                                turn_done_emitted = False
+                                if awaiting_post_tool_turn:
+                                    awaiting_post_tool_turn = False
+                                    post_tool_output_seen = True
+                                await _begin_assistant_turn()
+                                for part in server_content.model_turn.parts or []:
+                                    if part.inline_data and part.inline_data.data:
+                                        await _send_bytes(part.inline_data.data)
 
-                        if server_content.turn_complete:
+                        interaction_status = getattr(server_content, "interaction_status", None)
+                        is_interaction_idle = (
+                            interaction_status is not None
+                            and interaction_status == types.InteractionStatus.IDLE
+                        )
+                        is_turn_done = bool(server_content.turn_complete) or is_interaction_idle
+
+                        if is_turn_done:
+                            if pending_tool_calls > 0 or (awaiting_post_tool_turn and not post_tool_output_seen):
+                                # Pre-tool function-call sub-turn completed; wait for post-tool answer turn
+                                awaiting_post_tool_turn = False
+                                continue
+                            post_tool_output_seen = False
                             turn_state["is_greeting"] = False
                             if suppress_stale_audio:
                                 suppress_stale_audio = False
+                                suppress_stale_until = 0.0
                                 turn_state["speaker"] = "idle"
                                 turn_state["assistant_text"] = ""
-                            else:
+                                turn_done_emitted = False
+                            elif not turn_done_emitted:
+                                turn_done_emitted = True
                                 if turn_state["user_text"].strip():
                                     await _emit_user_transcript(
                                         turn_state["user_text"].strip(), interim=False
@@ -814,7 +875,10 @@ async def _run_live_session(
                                     "assistant_transcript": turn_state["assistant_text"].strip(),
                                 })
 
-                    if response.tool_call is not None and not suppress_stale_audio:
+                    if response.tool_call is not None and not _is_suppressing_stale():
+                        turn_done_emitted = False
+                        awaiting_post_tool_turn = True
+                        post_tool_output_seen = False
                         _spawn_tool_task(_handle_tool_call(response.tool_call, turn_generation))
 
             except WebSocketDisconnect:
