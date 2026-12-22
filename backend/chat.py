@@ -9,7 +9,9 @@ reasoning controls, multi-turn message structuring, and candidate model fallback
 from __future__ import annotations
 
 import logging
+import time
 
+import httpx
 from google.genai import types as genai_types
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -169,6 +171,26 @@ def _get_llm_client(
     return llm
 
 
+def _is_transient_network_error(exc: Exception) -> bool:
+    """Check if an exception is a transient HTTP/TLS/socket error worth retrying."""
+    if isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return any(
+        term in msg or term in name
+        for term in (
+            "getaddrinfo",
+            "connecterror",
+            "remoteprotocolerror",
+            "server disconnected",
+            "timed out",
+            "readtimeout",
+            "connection reset",
+        )
+    )
+
+
 def _invoke_vertex_model(
     settings: Settings,
     *,
@@ -180,11 +202,13 @@ def _invoke_vertex_model(
     thinking_level: str | None,
     timeout: float,
     include_thinking: bool = True,
+    use_cache: bool = True,
 ) -> str:
     """Invoke a Gemini model via Vertex AI (`google.genai.Client`)."""
     client = build_genai_client(
         settings,
         http_options=genai_types.HttpOptions(timeout=int(timeout * 1000)),
+        use_cache=use_cache,
     )
 
     system_parts: list[str] = []
@@ -196,12 +220,13 @@ def _invoke_vertex_model(
         if isinstance(msg, SystemMessage):
             system_parts.append(text)
         elif isinstance(msg, AIMessage):
-            contents.append(
-                genai_types.Content(
-                    role="model",
-                    parts=[genai_types.Part.from_text(text=text)],
+            if contents:
+                contents.append(
+                    genai_types.Content(
+                        role="model",
+                        parts=[genai_types.Part.from_text(text=text)],
+                    )
                 )
-            )
         else:
             contents.append(
                 genai_types.Content(
@@ -293,6 +318,7 @@ def generate_answer(settings: Settings, context: str, history: str, message: str
                             thinking_level=thinking_level,
                             timeout=timeout,
                             include_thinking=True,
+                            use_cache=(attempt == 1),
                         )
                     else:
                         assert llm is not None
@@ -357,6 +383,15 @@ def generate_answer(settings: Settings, context: str, history: str, message: str
                             fallback_text = _extract_text(fallback_response.content)
                         if fallback_text:
                             return fallback_text
+                    elif _is_transient_network_error(exc) and attempt < _MAX_RETRIES:
+                        logger.warning(
+                            "Transient network error for '%s' on attempt %d/%d (%s). Retrying with fresh client...",
+                            model_name,
+                            attempt,
+                            _MAX_RETRIES,
+                            exc,
+                        )
+                        time.sleep(0.35)
                     else:
                         raise
 
