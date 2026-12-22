@@ -1,4 +1,5 @@
 import type { ChatMessageData, ChatSource } from "../types/chat";
+import { getApiBaseUrl } from "./apiConfig";
 
 export type ApiChatResponse = {
 	session_id: string;
@@ -7,14 +8,13 @@ export type ApiChatResponse = {
 	confidence: "high" | "medium" | "low";
 };
 
-const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-
 export async function sendChatMessage(
 	message: string,
 	history: ChatMessageData[],
 	sessionId: string,
 	channel: "text" | "voice" = "text",
 ): Promise<ApiChatResponse> {
+	const apiUrl = getApiBaseUrl();
 	let response: Response;
 	try {
 		response = await fetch(`${apiUrl}/api/chat`, {
