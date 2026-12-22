@@ -19,6 +19,7 @@ Dependencies (injected at construction time):
 from __future__ import annotations
 
 import logging
+import threading
 from uuid import uuid4
 
 from app.application.ports.chat_repository_port import ChatRepositoryPort
@@ -53,6 +54,7 @@ class AssistantService:
         self._vector_store = vector_store
         self._repository = repository
         self._context_cache: dict[tuple[str, int], tuple[str, list[SourceReference]]] = {}
+        self._cache_lock = threading.Lock()
 
     # ── Public API ──────────────────────────────────────────────────────────
 
@@ -121,7 +123,8 @@ class AssistantService:
     def retrieve_context(self, query: str, k: int = 3) -> tuple[str, list[SourceReference]]:
         """Return formatted plain-text context string and source references."""
         cache_key = (query.strip().lower(), k)
-        cached = self._context_cache.get(cache_key)
+        with self._cache_lock:
+            cached = self._context_cache.get(cache_key)
         if cached is not None:
             return cached
 
@@ -135,9 +138,10 @@ class AssistantService:
         else:
             result = (self._build_context(documents), self._collect_sources(documents))
 
-        if len(self._context_cache) >= 48:
-            self._context_cache.pop(next(iter(self._context_cache)))
-        self._context_cache[cache_key] = result
+        with self._cache_lock:
+            if len(self._context_cache) >= 48:
+                self._context_cache.pop(next(iter(self._context_cache)))
+            self._context_cache[cache_key] = result
         return result
 
     # ── Private helpers ──────────────────────────────────────────────────────
