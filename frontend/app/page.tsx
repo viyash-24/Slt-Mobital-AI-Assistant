@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Menu, Mic, Moon, Plus, RotateCcw, Settings, Sun, Trash2, X } from "lucide-react";
 import { ChatInput } from "./components/ChatInput";
 import { ChatWindow } from "./components/ChatWindow";
@@ -30,6 +30,7 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [storageReady, setStorageReady] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
+  const activeRequestGenRef = useRef(0);
 
   // Apply dark mode class to document
   useEffect(() => {
@@ -85,6 +86,8 @@ export default function Home() {
   };
 
   const sendMessage = async (content: string) => {
+    const requestGen = ++activeRequestGenRef.current;
+    const historySnapshot = [...messages];
     setView("active");
     const userMessage: ChatMessageData = { id: `user-${Date.now()}`, role: "user", content, time: "Now" };
     const sessionId = activeSessionId ?? `session-${Date.now()}`;
@@ -105,7 +108,7 @@ export default function Home() {
     });
     setLoading(true);
     try {
-      const response = await sendChatMessage(content, messages, sessionId);
+      const response = await sendChatMessage(content, historySnapshot, sessionId);
       const assistantMessage: ChatMessageData = {
         id: `assistant-${Date.now()}`,
         role: "assistant",
@@ -114,7 +117,6 @@ export default function Home() {
         confidence: response.confidence,
         sources: response.sources,
       };
-      setMessages((current) => [...current, assistantMessage]);
       setSessions((current) =>
         current.map((session) =>
           session.id === sessionId
@@ -122,6 +124,9 @@ export default function Home() {
             : session
         )
       );
+      if (requestGen === activeRequestGenRef.current) {
+        setMessages((current) => [...current, assistantMessage]);
+      }
     } catch (error) {
       const errorMessage: ChatMessageData = {
         id: `error-${Date.now()}`,
@@ -129,7 +134,6 @@ export default function Home() {
         content: error instanceof Error ? error.message : "The assistant is temporarily unavailable.",
         time: "Now",
       };
-      setMessages((current) => [...current, errorMessage]);
       setSessions((current) =>
         current.map((session) =>
           session.id === sessionId
@@ -137,12 +141,19 @@ export default function Home() {
             : session
         )
       );
+      if (requestGen === activeRequestGenRef.current) {
+        setMessages((current) => [...current, errorMessage]);
+      }
     } finally {
-      setLoading(false);
+      if (requestGen === activeRequestGenRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   const startNewChat = () => {
+    activeRequestGenRef.current += 1;
+    setLoading(false);
     setMessages([]);
     setActiveSessionId(null);
     setView("welcome");
@@ -150,12 +161,16 @@ export default function Home() {
   };
 
   const clearChat = () => {
+    activeRequestGenRef.current += 1;
+    setLoading(false);
     setMessages([]);
     setActiveSessionId(null);
     setView("welcome");
   };
 
   const openSession = (session: ChatSession) => {
+    activeRequestGenRef.current += 1;
+    setLoading(false);
     setMessages(session.messages);
     setActiveSessionId(session.id);
     setView("active");
@@ -165,6 +180,8 @@ export default function Home() {
   const deleteSession = (sessionId: string) => {
     setSessions((current) => current.filter((session) => session.id !== sessionId));
     if (activeSessionId === sessionId) {
+      activeRequestGenRef.current += 1;
+      setLoading(false);
       setMessages([]);
       setActiveSessionId(null);
       setView("welcome");
