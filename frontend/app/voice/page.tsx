@@ -59,8 +59,8 @@ export default function VoiceAssistantPage() {
       isFirstMount.current = false;
       return;
     }
-    // Restart whenever the session is active OR in error state (user changed lang to retry).
-    if (state !== "idle" && state !== "connecting") {
+    // Restart whenever the session is active, connecting, OR in error state.
+    if (state !== "idle") {
       startSession();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
