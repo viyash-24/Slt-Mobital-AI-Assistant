@@ -53,6 +53,16 @@ app.include_router(knowledge_router(_rag))
 app.include_router(voice_live_router(_assistant, settings))
 
 
+@app.get("/")
+def root_status() -> dict[str, str]:
+    return {
+        "service": "SLT-MOBITEL AI Assistant API",
+        "status": "ok",
+        "health": "/api/health",
+        "docs": "/docs",
+    }
+
+
 # Compatibility fallback for any stale browser tabs requesting the legacy LiveKit token
 @app.api_route("/api/livekit/token", methods=["GET", "POST", "OPTIONS"])
 def livekit_token_deprecated() -> None:
