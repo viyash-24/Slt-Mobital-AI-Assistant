@@ -40,7 +40,7 @@ _OPTIMISED_VAD = types.AutomaticActivityDetection(
 
 _REALTIME_INPUT_CONFIG = types.RealtimeInputConfig(
     automatic_activity_detection=_OPTIMISED_VAD,
-    activity_handling="START_OF_ACTIVITY_INTERRUPTS",
+    activity_handling="NO_INTERRUPTION",
     turn_coverage="TURN_INCLUDES_ONLY_ACTIVITY",
 )
 
@@ -174,6 +174,7 @@ def _build_live_config(
     live_model: str = "",
     with_language_hint: bool = True,
     with_zero_thinking: bool = True,
+    allow_no_interruption: bool = True,
 ) -> types.LiveConnectConfig:
     _, bcp47, _ = _language_profile(language)
     hint = bcp47 if with_language_hint else None
@@ -185,6 +186,16 @@ def _build_live_config(
     if hint and hint.startswith("en"):
         speech_kwargs["language_code"] = hint
 
+    realtime_cfg = (
+        _REALTIME_INPUT_CONFIG
+        if allow_no_interruption
+        else types.RealtimeInputConfig(
+            automatic_activity_detection=_OPTIMISED_VAD,
+            activity_handling="START_OF_ACTIVITY_INTERRUPTS",
+            turn_coverage="TURN_INCLUDES_ONLY_ACTIVITY",
+        )
+    )
+
     config_kwargs: dict[str, Any] = {
         "response_modalities": ["AUDIO"],
         "speech_config": types.SpeechConfig(**speech_kwargs),
@@ -194,7 +205,7 @@ def _build_live_config(
         ),
         "input_audio_transcription": _transcription_config(hint),
         "output_audio_transcription": _transcription_config(hint),
-        "realtime_input_config": _REALTIME_INPUT_CONFIG,
+        "realtime_input_config": realtime_cfg,
         "context_window_compression": _CONTEXT_COMPRESSION,
         "temperature": 0.4,
     }
@@ -260,7 +271,7 @@ def _is_live_config_compatibility_error(exc: Exception) -> bool:
     message = str(exc).lower()
     return (
         code in (400, "400", 1007, 1008, "INVALID_ARGUMENT")
-        and any(term in message for term in ("language", "transcription", "thinking"))
+        and any(term in message for term in ("language", "transcription", "thinking", "activity"))
     )
 
 
@@ -326,9 +337,10 @@ def voice_live_router(assistant: AssistantService, settings: Settings) -> APIRou
             return
 
         configs = [
-            _build_live_config(language, live_model=live_model, with_language_hint=True, with_zero_thinking=True),
-            _build_live_config(language, live_model=live_model, with_language_hint=False, with_zero_thinking=True),
-            _build_live_config(language, live_model=live_model, with_language_hint=False, with_zero_thinking=False),
+            _build_live_config(language, live_model=live_model, with_language_hint=True, with_zero_thinking=True, allow_no_interruption=True),
+            _build_live_config(language, live_model=live_model, with_language_hint=False, with_zero_thinking=True, allow_no_interruption=True),
+            _build_live_config(language, live_model=live_model, with_language_hint=False, with_zero_thinking=False, allow_no_interruption=True),
+            _build_live_config(language, live_model=live_model, with_language_hint=False, with_zero_thinking=False, allow_no_interruption=False),
         ]
 
         session_cm = None
@@ -512,6 +524,13 @@ async def _run_live_session(
             logger.info("Triggered initial greeting [session=%s]", actual_session_id)
         except Exception as greet_exc:
             logger.warning("Could not trigger greeting: %s", greet_exc)
+            turn_state["is_greeting"] = False
+            turn_state["speaker"] = "idle"
+            await _send_json({
+                "type": "turn_complete",
+                "user_transcript": "",
+                "assistant_transcript": "",
+            })
 
     async def _emit_user_transcript(text: str, *, interim: bool = False) -> None:
         payload: dict[str, Any] = {
@@ -620,6 +639,13 @@ async def _run_live_session(
         finally:
             pending_tool_calls = max(0, pending_tool_calls - 1)
 
+    def _is_assistant_busy() -> bool:
+        return (
+            turn_state["speaker"] == "assistant"
+            or pending_tool_calls > 0
+            or awaiting_post_tool_turn
+        )
+
     async def forward_client_to_gemini() -> None:
         nonlocal suppress_stale_audio, suppress_stale_until, turn_done_emitted
         while True:
@@ -632,6 +658,9 @@ async def _run_live_session(
 
                 raw_bytes = msg.get("bytes")
                 if raw_bytes:
+                    if _is_assistant_busy():
+                        # Ignore stray/late mic packets while AI is processing or speaking
+                        continue
                     async with provider_send_lock:
                         await session.send_realtime_input(
                             audio=types.Blob(
@@ -653,6 +682,8 @@ async def _run_live_session(
                 msg_type = payload.get("type")
 
                 if msg_type == "audio":
+                    if _is_assistant_busy():
+                        continue
                     b64_data = payload.get("data", "")
                     if b64_data:
                         pcm_bytes = base64.b64decode(b64_data)
@@ -665,6 +696,8 @@ async def _run_live_session(
                             )
 
                 elif msg_type == "audio_stream_end":
+                    if turn_state["speaker"] == "assistant":
+                        continue
                     async with provider_send_lock:
                         await session.send_realtime_input(audio_stream_end=True)
 
@@ -765,16 +798,24 @@ async def _run_live_session(
                     if server_content is not None:
                         was_interrupted = bool(server_content.interrupted)
                         if was_interrupted:
-                            logger.info("Barge-in detected [session=%s]", actual_session_id)
-                            suppress_stale_audio = False
-                            suppress_stale_until = 0.0
-                            turn_done_emitted = False
-                            turn_state["is_greeting"] = False
-                            _invalidate_turn()
-                            turn_state["speaker"] = "user"
-                            turn_state["user_text"] = ""
-                            turn_state["assistant_text"] = ""
-                            await _send_json({"type": "interrupted"})
+                            # Under NO_INTERRUPTION turn-taking, never abort an active assistant response
+                            if turn_state["speaker"] == "assistant" and not suppress_stale_audio:
+                                logger.debug(
+                                    "Ignoring unexpected server interrupted flag during assistant speech [session=%s]",
+                                    actual_session_id,
+                                )
+                            else:
+                                logger.info("Barge-in detected [session=%s]", actual_session_id)
+                                suppress_stale_audio = False
+                                suppress_stale_until = 0.0
+                                turn_done_emitted = False
+                                turn_state["is_greeting"] = False
+                                _invalidate_turn()
+                                turn_state["speaker"] = "user"
+                                turn_state["user_text"] = ""
+                                turn_state["assistant_text"] = ""
+                                await _send_json({"type": "interrupted"})
+                                continue
 
                         interim = getattr(server_content, "interim_input_transcription", None)
                         if interim is not None:
@@ -803,7 +844,7 @@ async def _run_live_session(
                                 )
                                 await _emit_user_transcript(turn_state["user_text"].strip())
 
-                        if was_interrupted:
+                        if was_interrupted and turn_state["speaker"] != "assistant":
                             continue
 
                         suppressing = _is_suppressing_stale()
