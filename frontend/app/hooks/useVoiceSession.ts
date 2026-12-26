@@ -24,6 +24,15 @@ import {
   type SpeechEnhancementKernel,
 } from "../audio/speechEnhancementKernel";
 
+export type ConversationState =
+  | "IDLE"
+  | "CONNECTING"
+  | "READY"
+  | "LISTENING"
+  | "PROCESSING"
+  | "SPEAKING"
+  | "ERROR";
+
 export type UseVoiceSessionOptions = {
   language: string;
 };
@@ -202,6 +211,7 @@ function decodeBase64Pcm(base64Data: string): ArrayBuffer {
 
 export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   const [state, setState] = useState<VoiceState>("idle");
+  const [conversationState, setConversationState] = useState<ConversationState>("IDLE");
   const [statusMessage, setStatusMessage] = useState("Ready to Connect");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
@@ -212,6 +222,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
   const isMutedRef = useRef(isMuted);
   const stateRef = useRef<VoiceState>(state);
+  const conversationPhaseRef = useRef<ConversationState>("IDLE");
   const wsRef = useRef<WebSocket | null>(null);
   const isClosingRef = useRef(false);
   const userEndedRef = useRef(false);
@@ -230,6 +241,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   const fallbackKernelRef = useRef<SpeechEnhancementKernel | null>(null);
   const micEnhancedLevelRef = useRef(0);
   const hasStreamedSpeechRef = useRef(false);
+  const micTurnLockedRef = useRef(true);
 
   const playbackContextRef = useRef<AudioContext | null>(null);
   const playbackAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -242,8 +254,13 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   const activeSourcesSetRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const playbackEpochRef = useRef(0);
   const drainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const processingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const greetingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deviceChangeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const manualInterruptPendingRef = useRef(false);
   const terminalErrorRef = useRef(false);
   const microphoneErrorRef = useRef(false);
+  const initMicrophoneRef = useRef<(generation: number) => Promise<void>>(async () => {});
 
   const pcmRemainderRef = useRef<Uint8Array | null>(null);
   const turnCompleteReceivedRef = useRef(true);
@@ -308,43 +325,150 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     }
   }, []);
 
-  const syncAssistantSpeaking = useCallback((speaking: boolean) => {
-    if (speaking) {
+  const clearProcessingTimer = useCallback(() => {
+    if (processingTimerRef.current) {
+      clearTimeout(processingTimerRef.current);
+      processingTimerRef.current = null;
+    }
+  }, []);
+
+  const clearGreetingTimer = useCallback(() => {
+    if (greetingTimerRef.current) {
+      clearTimeout(greetingTimerRef.current);
+      greetingTimerRef.current = null;
+    }
+  }, []);
+
+  const syncMicTurnLock = useCallback((locked: boolean) => {
+    const wasLocked = micTurnLockedRef.current;
+    micTurnLockedRef.current = locked;
+    if (locked) {
       hasStreamedSpeechRef.current = false;
+      micEnhancedLevelRef.current = 0;
     }
     if (micWorkletNodeRef.current) {
       try {
+        if (wasLocked && !locked) {
+          micWorkletNodeRef.current.port.postMessage({ type: "reset_vad" });
+        }
         micWorkletNodeRef.current.port.postMessage({
           type: "set_assistant_speaking",
-          speaking,
+          speaking: locked,
         });
       } catch {
         /* ignore */
       }
     }
     if (fallbackKernelRef.current) {
-      fallbackKernelRef.current.setAssistantSpeaking(speaking);
+      if (wasLocked && !locked) {
+        fallbackKernelRef.current.resetVad();
+      }
+      fallbackKernelRef.current.setAssistantSpeaking(locked);
     }
   }, []);
+
+  const transitionPhase = useCallback(
+    (next: ConversationState, message?: string) => {
+      conversationPhaseRef.current = next;
+      setConversationState(next);
+
+      const voiceState: VoiceState =
+        next === "IDLE"
+          ? "idle"
+          : next === "CONNECTING"
+          ? "connecting"
+          : next === "PROCESSING"
+          ? "thinking"
+          : next === "SPEAKING"
+          ? "speaking"
+          : next === "ERROR"
+          ? "error"
+          : "listening";
+
+      stateRef.current = voiceState;
+      setState(voiceState);
+      if (message !== undefined) {
+        setStatusMessage(message);
+      }
+
+      // Enforce strict non-interruptible turn-taking: lock mic uplink during CONNECTING/PROCESSING/SPEAKING
+      const shouldLockMic =
+        next === "CONNECTING" || next === "PROCESSING" || next === "SPEAKING";
+      syncMicTurnLock(shouldLockMic);
+    },
+    [syncMicTurnLock]
+  );
+
+  const resumeListening = useCallback(() => {
+    if (
+      userEndedRef.current ||
+      terminalErrorRef.current ||
+      microphoneErrorRef.current ||
+      conversationPhaseRef.current === "IDLE" ||
+      conversationPhaseRef.current === "ERROR"
+    ) {
+      return;
+    }
+    transitionPhase("READY", "Ready to listen...");
+    transitionPhase("LISTENING", "Listening to you...");
+  }, [transitionPhase]);
+
+  const armProcessingTimeout = useCallback(
+    (timeoutMs = 14000) => {
+      clearProcessingTimer();
+      processingTimerRef.current = setTimeout(() => {
+        processingTimerRef.current = null;
+        if (conversationPhaseRef.current === "PROCESSING" && !isSpeakingRef.current) {
+          resumeListening();
+        }
+      }, timeoutMs);
+    },
+    [clearProcessingTimer, resumeListening]
+  );
+
+  const armGreetingTimeout = useCallback(
+    (timeoutMs = 6000) => {
+      clearGreetingTimer();
+      greetingTimerRef.current = setTimeout(() => {
+        greetingTimerRef.current = null;
+        if (
+          isGreetingActiveRef.current &&
+          conversationPhaseRef.current === "SPEAKING" &&
+          !isSpeakingRef.current
+        ) {
+          isGreetingActiveRef.current = false;
+          resumeListening();
+        }
+      }, timeoutMs);
+    },
+    [clearGreetingTimer, resumeListening]
+  );
 
   const finishPlaybackTurn = useCallback(
     (epoch: number) => {
       if (epoch !== playbackEpochRef.current) return;
       clearDrainTimer();
+      clearProcessingTimer();
+      clearGreetingTimer();
+      turnScheduledEndTimeRef.current = 0;
       isGreetingActiveRef.current = false;
       isSpeakingRef.current = false;
-      syncAssistantSpeaking(false);
-      if (stateRef.current === "speaking" || stateRef.current === "thinking") {
-        setState("listening");
-        setStatusMessage("Listening to you...");
+      if (
+        conversationPhaseRef.current === "SPEAKING" ||
+        conversationPhaseRef.current === "PROCESSING" ||
+        conversationPhaseRef.current === "READY"
+      ) {
+        resumeListening();
       }
     },
-    [clearDrainTimer, syncAssistantSpeaking]
+    [clearDrainTimer, clearGreetingTimer, clearProcessingTimer, resumeListening]
   );
 
   const stopAllPlayback = useCallback(() => {
     playbackEpochRef.current += 1;
     clearDrainTimer();
+    clearProcessingTimer();
+    clearGreetingTimer();
     pcmRemainderRef.current = null;
     pendingWorkletSamplesRef.current = [];
     turnScheduledEndTimeRef.current = 0;
@@ -368,13 +492,12 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     activeSourcesSetRef.current.clear();
     isSpeakingRef.current = false;
     isGreetingActiveRef.current = false;
-    syncAssistantSpeaking(false);
     if (playbackContextRef.current) {
       nextPlayTimeRef.current = playbackContextRef.current.currentTime;
     } else {
       nextPlayTimeRef.current = 0;
     }
-  }, [clearDrainTimer, syncAssistantSpeaking]);
+  }, [clearDrainTimer, clearGreetingTimer, clearProcessingTimer]);
 
   const closeSocket = useCallback(() => {
     if (reconnectTimerRef.current) {
@@ -423,6 +546,11 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         t.stop();
       });
       micStreamRef.current = null;
+    }
+
+    if (deviceChangeTimerRef.current) {
+      clearTimeout(deviceChangeTimerRef.current);
+      deviceChangeTimerRef.current = null;
     }
 
     if (captureContextRef.current) {
@@ -629,14 +757,15 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         if (float32.length === 0) return;
 
         clearDrainTimer();
+        clearProcessingTimer();
+        clearGreetingTimer();
         turnCompleteReceivedRef.current = false;
         turnCompleteRef.current = false;
 
-        if (!isSpeakingRef.current || stateRef.current !== "speaking") {
+        if (!isSpeakingRef.current || conversationPhaseRef.current !== "SPEAKING") {
           isSpeakingRef.current = true;
-          syncAssistantSpeaking(true);
-          setState("speaking");
-          setStatusMessage(
+          transitionPhase(
+            "SPEAKING",
             isGreetingActiveRef.current
               ? "AI Assistant is greeting you..."
               : "AI Assistant is speaking..."
@@ -645,12 +774,6 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
         const chunkDurationSec = float32.length / OUTPUT_SAMPLE_RATE;
         const now = activeContext.currentTime;
-        if (nextPlayTimeRef.current < now) {
-          nextPlayTimeRef.current = now + 0.12;
-        } else if (nextPlayTimeRef.current > now + 6.0) {
-          // Prevent drifted clock from holding the turn_complete watchdog open too long
-          nextPlayTimeRef.current = now + 1.5;
-        }
 
         // 3. Route through AudioWorklet ring-buffer player for click-free, gapless playback
         if (playbackWorkletReadyRef.current && playbackWorkletNodeRef.current) {
@@ -658,19 +781,24 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
             { type: "audio", samples: float32 },
             [float32.buffer]
           );
-          nextPlayTimeRef.current += chunkDurationSec;
-          turnScheduledEndTimeRef.current = nextPlayTimeRef.current;
+          turnScheduledEndTimeRef.current =
+            Math.max(now + 0.12, turnScheduledEndTimeRef.current) + chunkDurationSec;
+          nextPlayTimeRef.current = turnScheduledEndTimeRef.current;
           return;
         }
 
         if (playbackWorkletLoadingRef.current && !playbackWorkletFailedRef.current) {
           pendingWorkletSamplesRef.current.push(float32);
-          nextPlayTimeRef.current += chunkDurationSec;
-          turnScheduledEndTimeRef.current = nextPlayTimeRef.current;
+          turnScheduledEndTimeRef.current =
+            Math.max(now + 0.12, turnScheduledEndTimeRef.current) + chunkDurationSec;
+          nextPlayTimeRef.current = turnScheduledEndTimeRef.current;
           return;
         }
 
         // 4. Fallback: AudioBufferSourceNode scheduling if AudioWorklet is unavailable
+        if (nextPlayTimeRef.current < now) {
+          nextPlayTimeRef.current = now + 0.12;
+        }
         const audioBuffer = activeContext.createBuffer(1, float32.length, OUTPUT_SAMPLE_RATE);
         audioBuffer.getChannelData(0).set(float32);
 
@@ -690,12 +818,15 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         source.onended = () => {
           if (epoch !== playbackEpochRef.current) return;
           activeSourcesSetRef.current.delete(source);
+          if (activeSourcesSetRef.current.size === 0 && turnCompleteReceivedRef.current) {
+            finishPlaybackTurn(epoch);
+          }
         };
       } catch (err) {
         console.error("Error playing audio chunk:", err);
       }
     },
-    [clearDrainTimer, prewarmPlaybackContext, syncAssistantSpeaking]
+    [clearDrainTimer, clearGreetingTimer, clearProcessingTimer, finishPlaybackTurn, prewarmPlaybackContext, transitionPhase]
   );
 
   const handleCaptureEvent = useCallback(
@@ -706,40 +837,35 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       enhRms?: number;
       isSpeechActive?: boolean;
     }) => {
+      const phase = conversationPhaseRef.current;
+      const canCaptureSpeech =
+        phase === "LISTENING" && !micTurnLockedRef.current && !isSpeakingRef.current;
+
       if (payload.type === "level") {
         micEnhancedLevelRef.current =
-          payload.isSpeechActive && !isMutedRef.current
+          canCaptureSpeech && payload.isSpeechActive && !isMutedRef.current
             ? Math.min(1, (payload.enhRms ?? 0) * 5.5)
             : 0;
         return;
       }
 
-      const ws = wsRef.current;
-      const buffers = payload.buffers ?? [];
-
+      // Enforce strict turn-taking: microphone input must NEVER trigger automatic barge-in
       if (payload.type === "barge_in") {
-        if (isMutedRef.current || !ws || ws.readyState !== WebSocket.OPEN) return;
-        stopAllPlayback();
-        ws.send(JSON.stringify({ type: "interrupt" }));
-        for (const frame of buffers) {
-          ws.send(frame);
-          hasStreamedSpeechRef.current = true;
-        }
-        micEnhancedLevelRef.current = Math.min(1, (payload.enhRms ?? 0) * 5.5);
-        setState("listening");
-        setStatusMessage("Listening to you...");
         return;
       }
 
       // type === "vad_frames"
       micEnhancedLevelRef.current =
-        payload.isSpeechActive && !isMutedRef.current
+        canCaptureSpeech && payload.isSpeechActive && !isMutedRef.current
           ? Math.min(1, (payload.enhRms ?? 0) * 5.5)
           : 0;
 
-      if (isMutedRef.current || !ws || ws.readyState !== WebSocket.OPEN) return;
-      if (isSpeakingRef.current) return;
+      const ws = wsRef.current;
+      if (!canCaptureSpeech || isMutedRef.current || !ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
 
+      const buffers = payload.buffers ?? [];
       for (const frame of buffers) {
         ws.send(frame);
         hasStreamedSpeechRef.current = true;
@@ -752,9 +878,12 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         } catch {
           /* ignore */
         }
+        // User finished speaking -> lock mic and enter PROCESSING until AI completes full response
+        transitionPhase("PROCESSING", "Processing your question...");
+        armProcessingTimeout(14000);
       }
     },
-    [stopAllPlayback]
+    [armProcessingTimeout, transitionPhase]
   );
 
   const initMicrophone = useCallback(async (generation: number) => {
@@ -776,7 +905,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
           micWorkletNodeRef.current.port.postMessage({ type: "reset_vad" });
           micWorkletNodeRef.current.port.postMessage({
             type: "set_assistant_speaking",
-            speaking: isSpeakingRef.current,
+            speaking: micTurnLockedRef.current,
           });
           micWorkletNodeRef.current.port.postMessage({
             type: "set_muted",
@@ -788,7 +917,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       }
       if (fallbackKernelRef.current) {
         fallbackKernelRef.current.resetVad();
-        fallbackKernelRef.current.setAssistantSpeaking(isSpeakingRef.current);
+        fallbackKernelRef.current.setAssistantSpeaking(micTurnLockedRef.current);
         fallbackKernelRef.current.setMuted(isMutedRef.current);
       }
       return;
@@ -856,7 +985,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       stream.getAudioTracks().forEach((track) => {
         track.onended = () => {
           if (!isCurrent() || userEndedRef.current || micStreamRef.current !== stream) return;
-          console.warn("[Voice] Microphone track ended unexpectedly");
+          console.warn("[Voice] Microphone track ended (device unplugged or switched); re-acquiring...");
           micEnhancedLevelRef.current = 0;
           if (hasStreamedSpeechRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
             hasStreamedSpeechRef.current = false;
@@ -865,6 +994,9 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
             } catch {
               /* ignore */
             }
+          }
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            void initMicrophoneRef.current(connGenRef.current);
           }
         };
       });
@@ -917,13 +1049,13 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
           return;
         }
         const workletNode = new AudioWorkletNode(ctx, "speech-enhanced-capture-processor", {
-          processorOptions: { browserAgcActive },
+          processorOptions: { browserAgcActive, allowBargeIn: false },
         });
         micWorkletNodeRef.current = workletNode;
 
         workletNode.port.postMessage({
           type: "set_assistant_speaking",
-          speaking: isSpeakingRef.current,
+          speaking: micTurnLockedRef.current,
         });
         workletNode.port.postMessage({
           type: "set_muted",
@@ -967,8 +1099,9 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
           preRollFrames: SPEECH_ENHANCEMENT_DEFAULTS.PRE_ROLL_FRAMES,
           hangoverFrames: SPEECH_ENHANCEMENT_DEFAULTS.HANGOVER_FRAMES,
           bargeInHoldFrames: SPEECH_ENHANCEMENT_DEFAULTS.BARGE_IN_HOLD_FRAMES,
+          allowBargeIn: false,
         });
-        kernel.setAssistantSpeaking(isSpeakingRef.current);
+        kernel.setAssistantSpeaking(micTurnLockedRef.current);
         kernel.setMuted(isMutedRef.current);
         fallbackKernelRef.current = kernel;
 
@@ -1017,11 +1150,61 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       console.warn("Microphone access error:", err);
       if (!isCurrent()) return;
       microphoneErrorRef.current = true;
-      setState("error");
+      stopAllPlayback();
+      isClosingRef.current = true;
+      closeSocket();
+      isClosingRef.current = false;
+      transitionPhase("ERROR", "Microphone Required");
       setErrorMessage("Please grant microphone access to talk with the AI Assistant.");
-      setStatusMessage("Microphone Required");
     }
-  }, [handleCaptureEvent]);
+  }, [closeSocket, handleCaptureEvent, stopAllPlayback, transitionPhase]);
+
+  useEffect(() => {
+    initMicrophoneRef.current = initMicrophone;
+  }, [initMicrophone]);
+
+  useEffect(() => {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.addEventListener !== "function"
+    ) {
+      return;
+    }
+
+    const handleDeviceChange = () => {
+      if (
+        userEndedRef.current ||
+        microphoneErrorRef.current ||
+        conversationPhaseRef.current === "IDLE" ||
+        conversationPhaseRef.current === "ERROR" ||
+        wsRef.current?.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+
+      if (deviceChangeTimerRef.current) {
+        clearTimeout(deviceChangeTimerRef.current);
+      }
+      deviceChangeTimerRef.current = setTimeout(() => {
+        deviceChangeTimerRef.current = null;
+        if (userEndedRef.current || wsRef.current?.readyState !== WebSocket.OPEN) return;
+        const activeTrack = micStreamRef.current?.getAudioTracks()[0];
+        if (!activeTrack || activeTrack.readyState !== "live") {
+          void initMicrophoneRef.current(connGenRef.current);
+        }
+      }, 350);
+    };
+
+    navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+      if (deviceChangeTimerRef.current) {
+        clearTimeout(deviceChangeTimerRef.current);
+        deviceChangeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const startSession = useCallback(async () => {
     if (startLockRef.current) return;
@@ -1046,8 +1229,8 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     }
     isGreetingActiveRef.current = true;
     isSpeakingRef.current = false;
-    setState("connecting");
-    setStatusMessage("Connecting to Gemini Live API...");
+    manualInterruptPendingRef.current = false;
+    transitionPhase("CONNECTING", "Connecting to Gemini Live API...");
     turnCompleteRef.current = true;
 
     sessionIdRef.current = `voice-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1099,31 +1282,36 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
               reconnectAttemptsRef.current = 0;
               isGreetingActiveRef.current = true;
               isSpeakingRef.current = false;
-              syncAssistantSpeaking(false);
-              setState("speaking");
-              setStatusMessage("AI Assistant is greeting you...");
+              transitionPhase("SPEAKING", "AI Assistant is greeting you...");
+              armGreetingTimeout(6000);
               break;
 
             case "turn_start":
               if (msg.speaker === "assistant") {
-                setState("speaking");
-                setStatusMessage(
+                clearProcessingTimer();
+                clearGreetingTimer();
+                transitionPhase(
+                  "SPEAKING",
                   msg.detail === "greeting" || isGreetingActiveRef.current
                     ? "AI Assistant is greeting you..."
                     : "AI Assistant is speaking..."
                 );
               } else if (msg.speaker === "user") {
-                isGreetingActiveRef.current = false;
-                if (isSpeakingRef.current) {
-                  stopAllPlayback();
+                // Never allow a late/stray user turn_start to interrupt active AI processing or speaking
+                if (
+                  isSpeakingRef.current ||
+                  conversationPhaseRef.current === "SPEAKING" ||
+                  conversationPhaseRef.current === "PROCESSING"
+                ) {
+                  break;
                 }
+                isGreetingActiveRef.current = false;
                 turnCompleteRef.current = false;
                 turnCompleteReceivedRef.current = false;
                 setAssistantTranscript("");
                 setSources([]);
-                if (stateRef.current !== "listening") {
-                  setState("listening");
-                  setStatusMessage("Listening to you...");
+                if (conversationPhaseRef.current !== "LISTENING") {
+                  transitionPhase("LISTENING", "Listening to you...");
                 }
               }
               break;
@@ -1133,6 +1321,17 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
               break;
 
             case "interrupted": {
+              const wasExplicitInterrupt = manualInterruptPendingRef.current;
+              manualInterruptPendingRef.current = false;
+              if (
+                !wasExplicitInterrupt &&
+                (conversationPhaseRef.current === "SPEAKING" ||
+                  conversationPhaseRef.current === "PROCESSING" ||
+                  isSpeakingRef.current)
+              ) {
+                // Ignore unrequested interruption signals while enforcing non-interruptible turn-taking
+                break;
+              }
               const wasSpeaking = isSpeakingRef.current;
               stopAllPlayback();
               isGreetingActiveRef.current = false;
@@ -1144,24 +1343,35 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
               }
               setAssistantTranscript("");
               setSources([]);
-              setState("listening");
-              setStatusMessage("Listening to you...");
+              resumeListening();
               break;
             }
 
             case "turn_complete": {
               turnCompleteRef.current = true;
               turnCompleteReceivedRef.current = true;
+              clearProcessingTimer();
+              clearGreetingTimer();
               if (msg.user_transcript) setUserTranscript(msg.user_transcript);
               if (msg.assistant_transcript) setAssistantTranscript(msg.assistant_transcript);
 
+              const currentEpoch = playbackEpochRef.current;
               const currentCtx = playbackContextRef.current;
               const audioTime = currentCtx ? currentCtx.currentTime : 0;
               const scheduledEnd = turnScheduledEndTimeRef.current;
-              const currentEpoch = playbackEpochRef.current;
+              const hasQueuedPlayback =
+                isSpeakingRef.current ||
+                pendingWorkletSamplesRef.current.length > 0 ||
+                activeSourcesSetRef.current.size > 0;
+
+              if (!hasQueuedPlayback) {
+                finishPlaybackTurn(currentEpoch);
+                break;
+              }
+
               const remainingMs = Math.min(
-                4500,
-                Math.max(80, (scheduledEnd - audioTime) * 1000 + 80)
+                45000,
+                Math.max(120, (scheduledEnd - audioTime) * 1000 + 120)
               );
 
               if (playbackWorkletReadyRef.current && playbackWorkletNodeRef.current) {
@@ -1176,8 +1386,8 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
                 clearDrainTimer();
                 const watchdogMs =
                   currentCtx && currentCtx.state === "running"
-                    ? Math.max(400, remainingMs + 600)
-                    : 250;
+                    ? Math.max(1500, remainingMs + 2000)
+                    : 300;
                 drainTimerRef.current = setTimeout(() => {
                   finishPlaybackTurn(currentEpoch);
                 }, watchdogMs);
@@ -1193,8 +1403,12 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
             case "transcript":
               if (msg.role === "user" && typeof msg.text === "string" && msg.text) {
                 setUserTranscript(msg.text);
-                // When user speech is streaming, clear stale assistant transcript from prior turn
-                if (turnCompleteRef.current) {
+                // When user speech is streaming before assistant turn starts, clear stale prior assistant transcript
+                if (
+                  turnCompleteRef.current &&
+                  conversationPhaseRef.current === "LISTENING" &&
+                  !isSpeakingRef.current
+                ) {
                   turnCompleteRef.current = false;
                   setAssistantTranscript("");
                   setSources([]);
@@ -1210,12 +1424,16 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
             case "status":
               if (msg.state === "thinking") {
-                setState("thinking");
-                setStatusMessage(msg.detail || "Searching SLT-MOBITEL knowledge...");
+                if (conversationPhaseRef.current !== "SPEAKING" && !isSpeakingRef.current) {
+                  transitionPhase(
+                    "PROCESSING",
+                    msg.detail || "Searching SLT-MOBITEL knowledge..."
+                  );
+                  armProcessingTimeout(15000);
+                }
               } else if (msg.state === "speaking") {
-                if (isSpeakingRef.current) {
-                  setState("speaking");
-                  setStatusMessage("AI Assistant is speaking...");
+                if (isSpeakingRef.current && conversationPhaseRef.current !== "SPEAKING") {
+                  transitionPhase("SPEAKING", "AI Assistant is speaking...");
                 }
               }
               break;
@@ -1227,9 +1445,9 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
             case "error":
               terminalErrorRef.current = true;
-              setState("error");
+              stopAllPlayback();
+              transitionPhase("ERROR", "Error");
               setErrorMessage(msg.message || "Voice session error occurred.");
-              setStatusMessage("Error");
               break;
 
             default:
@@ -1249,8 +1467,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         if (generation !== connGenRef.current) return;
         if (wsRef.current === ws) wsRef.current = null;
         if (userEndedRef.current || isClosingRef.current) {
-          setState("idle");
-          setStatusMessage("Call Ended");
+          transitionPhase("IDLE", "Call Ended");
           return;
         }
         console.log(`[Voice] WebSocket closed: code=${event.code}`);
@@ -1258,34 +1475,31 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
       };
     } catch (err) {
       console.error("Failed to start voice session:", err);
-      setState("error");
+      transitionPhase("ERROR", "Connection Failed");
       setErrorMessage("Failed to start voice session. Check server status.");
-      setStatusMessage("Connection Failed");
     } finally {
       startLockRef.current = false;
     }
-  }, [clearDrainTimer, closeSocket, finishPlaybackTurn, initMicrophone, playPcmBuffer, prewarmPlaybackContext, startVisualizerLoop, stopAllPlayback, syncAssistantSpeaking]);
+  }, [armGreetingTimeout, armProcessingTimeout, clearDrainTimer, clearGreetingTimer, clearProcessingTimer, closeSocket, finishPlaybackTurn, initMicrophone, playPcmBuffer, prewarmPlaybackContext, resumeListening, startVisualizerLoop, stopAllPlayback, transitionPhase]);
 
   const scheduleReconnect = useCallback((generation: number) => {
     if (userEndedRef.current || terminalErrorRef.current || generation !== connGenRef.current) return;
     if (reconnectTimerRef.current) return;
     if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
-      setState("error");
+      transitionPhase("ERROR", "Connection Lost");
       setErrorMessage("Unable to connect to the voice assistant. Ensure backend is running.");
-      setStatusMessage("Connection Lost");
       return;
     }
     reconnectAttemptsRef.current += 1;
     const delayMs = RECONNECT_DELAY_MS * reconnectAttemptsRef.current;
-    setState("connecting");
+    transitionPhase("CONNECTING", "Connection lost. Reconnecting...");
     setErrorMessage(null);
-    setStatusMessage("Connection lost. Reconnecting...");
     reconnectTimerRef.current = setTimeout(() => {
       reconnectTimerRef.current = null;
       if (userEndedRef.current || terminalErrorRef.current || generation !== connGenRef.current) return;
       void startSession();
     }, delayMs);
-  }, [startSession]);
+  }, [startSession, transitionPhase]);
 
   useEffect(() => {
     scheduleReconnectRef.current = scheduleReconnect;
@@ -1296,16 +1510,22 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
     connGenRef.current += 1;
     startLockRef.current = false;
     reconnectAttemptsRef.current = 0;
+    manualInterruptPendingRef.current = false;
     cleanupAudio();
     isClosingRef.current = false;
-    setState("idle");
-    setStatusMessage("Call Ended");
-  }, [cleanupAudio]);
+    transitionPhase("IDLE", "Call Ended");
+  }, [cleanupAudio, transitionPhase]);
 
   const toggleMute = useCallback(() => {
     setIsMuted((prev) => {
       const next = !prev;
-      if (next && wsRef.current?.readyState === WebSocket.OPEN) {
+      if (
+        next &&
+        hasStreamedSpeechRef.current &&
+        conversationPhaseRef.current === "LISTENING" &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
+        hasStreamedSpeechRef.current = false;
         try {
           wsRef.current.send(JSON.stringify({ type: "audio_stream_end" }));
         } catch {
@@ -1317,6 +1537,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
   }, []);
 
   const interrupt = useCallback(() => {
+    manualInterruptPendingRef.current = true;
     stopAllPlayback();
     isGreetingActiveRef.current = false;
     isSpeakingRef.current = false;
@@ -1328,9 +1549,8 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
         /* ignore */
       }
     }
-    setState("listening");
-    setStatusMessage("Listening to you...");
-  }, [stopAllPlayback]);
+    resumeListening();
+  }, [resumeListening, stopAllPlayback]);
 
   useEffect(() => {
     return () => {
@@ -1342,6 +1562,7 @@ export function useVoiceSession({ language = "EN" }: UseVoiceSessionOptions) {
 
   return {
     state,
+    conversationState,
     statusMessage,
     errorMessage,
     isMuted,
