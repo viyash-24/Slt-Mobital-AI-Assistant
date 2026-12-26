@@ -26,8 +26,8 @@ class GeminiLLMAdapter:
             ConfigurationError – GOOGLE_API_KEY not set.
             ProviderError      – LLM call failed after retries.
         """
-        if not self._settings.google_api_key:
-            raise ConfigurationError("GOOGLE_API_KEY is not configured.")
+        if not self._settings.ai_configured:
+            raise ConfigurationError("AI credentials (GOOGLE_API_KEY or Vertex AI) are not configured.")
         try:
             from chat import generate_answer  # noqa: PLC0415
             return generate_answer(self._settings, context, history, message, channel=channel)
